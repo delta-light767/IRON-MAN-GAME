@@ -1,0 +1,6 @@
+{
+  "name": "AEGIS",
+  "description": "A browser flight sandbox with destructible city blocks, modular suits and an invasion campaign.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
