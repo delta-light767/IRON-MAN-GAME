@@ -435,24 +435,24 @@ export function createPilotRig(scene) {
   const irisMap = makeIrisTexture()
   const coreMask = makeTriMaskTexture()
 
-  // Rich, sleek dark ballistic-weave undersuit (high roughness / low metalness so it reads like fabric, NOT plastic!).
+  // Rich, sleek dark ballistic-weave undersuit (high roughness / low metalness so it reads like woven fabric, NOT clay/plastic).
   const suitMat = new T.MeshStandardMaterial({
-    color: 0x202630,
+    color: 0x1d232d,
     map: fabric.map,
     bumpMap: fabric.bumpMap,
-    bumpScale: 0.0045,
-    roughness: 0.78,
-    metalness: 0.08,
+    bumpScale: 0.0085,
+    roughness: 0.84,
+    metalness: 0.06,
   })
-  // Sleek contoured tactical armor panels contrasting against the matte fabric.
+  // Sleek contoured tactical armor panels contrasting sharply against the matte fabric.
   const padMat = new T.MeshPhysicalMaterial({
-    color: 0x2f3744,
+    color: 0x2c3442,
     bumpMap: fabric.bumpMap,
-    bumpScale: 0.002,
-    roughness: 0.42,
-    metalness: 0.46,
-    clearcoat: 0.22,
-    clearcoatRoughness: 0.42,
+    bumpScale: 0.0032,
+    roughness: 0.36,
+    metalness: 0.56,
+    clearcoat: 0.30,
+    clearcoatRoughness: 0.34,
   })
   const trimMat = new T.MeshStandardMaterial({
     color: 0x8b1e24,
@@ -483,23 +483,23 @@ export function createPilotRig(scene) {
     depthWrite: false,
   })
 
-  // Realistic human skin/hair/eyes.
+  // Realistic human skin/hair/eyes (matte-soft natural subsurface feel, zero wax/clay glare).
   const faceMat = new T.MeshPhysicalMaterial({
     color: 0xf7e4d5,
     map: faceMap,
-    roughness: 0.66,
+    roughness: 0.72,
     metalness: 0.0,
-    sheen: 0.24,
-    sheenRoughness: 0.72,
-    sheenColor: new T.Color(0xe59c80),
+    sheen: 0.16,
+    sheenRoughness: 0.84,
+    sheenColor: new T.Color(0xd99278),
   })
   const skinMat = new T.MeshPhysicalMaterial({
-    color: 0xd09876,
-    roughness: 0.68,
+    color: 0xcf9674,
+    roughness: 0.74,
     metalness: 0.0,
-    sheen: 0.22,
-    sheenRoughness: 0.72,
-    sheenColor: new T.Color(0xe2987e),
+    sheen: 0.14,
+    sheenRoughness: 0.84,
+    sheenColor: new T.Color(0xd99278),
   })
   const lipMat = new T.MeshStandardMaterial({
     color: 0xa46254,
@@ -1075,11 +1075,14 @@ export function createPilotRig(scene) {
   let sSpineX = 0.022, sSpineY = 0, sSpineZ = 0
   let sHipsYRot = 0, sHipsZRot = 0
   let sHeadX = 0, sHeadY = 0
-  let sLArmX = 0.04, sLArmZ = -0.22, sLElbowX = 0.25
-  let sRArmX = 0.04, sRArmZ = 0.22, sRElbowX = 0.25
-  let sLLegX = 0, sLKneeX = 0, sLAnkX = 0
-  let sRLegX = 0, sRKneeX = 0, sRAnkX = 0
+  let sLArmX = 0.04, sLArmY = 0, sLArmZ = -0.22, sLElbowX = 0.25, sLWristX = 0
+  let sRArmX = 0.04, sRArmY = 0, sRArmZ = 0.22, sRElbowX = 0.25, sRWristX = 0
+  let sLLegX = 0, sLKneeX = -0.05, sLAnkX = 0.02
+  let sRLegX = 0, sRKneeX = -0.05, sRAnkX = 0.02
+  let sHipsXRot = 0
   let sWalkMove = 0
+  let sHeadZ = 0
+  let lastMoveDir = 1
 
   // Zero-GC scratch objects for live 13-node ragdoll quaternion blending.
   const _down = new T.Vector3(0, -1, 0)
@@ -1194,23 +1197,27 @@ export function createPilotRig(scene) {
     surfaceId = 'concrete',
     slopePitch = 0,
     vy = 0,
+    deployPose = 0,
+    turnRate = 0,
+    landing = 0,
+    climbPhase = 0,
   } = {}) {
     if (finish) setPalette(finish, accent ?? 0x7ae2ff)
     else if (accent != null) glowMat.color.setHex(accent)
 
     const k = Math.min(0.06, Math.max(0.001, dt || 0.016))
-    const blend = mode === 'sit' ? 14 : stumble > 0.05 ? 16 : 11
+    const blend = mode === 'sit' ? 14 : mode === 'deployFly' ? 8.5 : (mode === 'climbUp' || mode === 'climbDown') ? 14 : stumble > 0.05 ? 16 : 9.5
 
-    let tHipsY = 0.94, tHipsYRot = 0, tHipsZRot = 0
+    let tHipsY = 0.94, tHipsXRot = 0, tHipsYRot = 0, tHipsZRot = 0
     let tSpineX = 0, tSpineY = 0, tSpineZ = 0
-    let tHeadX = 0, tHeadY = 0
+    let tHeadX = 0, tHeadY = 0, tHeadZ = 0
     // Three.js facing -Z, limbs along -Y:
     // left arm (-1) opens OUTWARD with NEGATIVE rotation.z!
     // right arm (+1) opens OUTWARD with POSITIVE rotation.z!
-    let tLArmX = 0.04, tLArmZ = -0.22, tLElbowX = 0.24
-    let tRArmX = 0.04, tRArmZ = 0.22, tRElbowX = 0.24
-    let tLLegX = 0, tLKneeX = 0, tLAnkX = 0
-    let tRLegX = 0, tRKneeX = 0, tRAnkX = 0
+    let tLArmX = 0.04, tLArmY = 0, tLArmZ = -0.22, tLElbowX = 0.24, tLWristX = 0.04
+    let tRArmX = 0.04, tRArmY = 0, tRArmZ = 0.22, tRElbowX = 0.24, tRWristX = 0.04
+    let tLLegX = 0, tLKneeX = -0.045, tLAnkX = 0.02
+    let tRLegX = 0, tRKneeX = -0.045, tRAnkX = 0.02
 
     const breath = Math.sin(time * 2.05)
     const heavySurface = surfaceId === 'mud' || surfaceId === 'sand' || surfaceId === 'shallowWater'
@@ -1232,66 +1239,198 @@ export function createPilotRig(scene) {
       tRArmZ = 0.21
       tLElbowX = 0.55
       tRElbowX = 0.55
+      tLWristX = 0.14
+      tRWristX = 0.14
+    } else if (mode === 'crouch') {
+      const moveTarget = Math.min(1, speed / 2.6)
+      sWalkMove = dampVal(sWalkMove, moveTarget, 8.5, k)
+      phase += k * 4.8 * Math.max(0.25, moveTarget)
+      const sw = Math.sin(phase) * moveTarget
+      tHipsY = 0.66 - Math.abs(sw) * 0.025
+      tSpineX = -0.34
+      tHeadX = 0.30
+      tLLegX = 0.62 + sw * 0.32
+      tRLegX = 0.62 - sw * 0.32
+      tLKneeX = -1.16 - Math.max(0, -sw) * 0.22
+      tRKneeX = -1.16 - Math.max(0, sw) * 0.22
+      tLAnkX = 0.44
+      tRAnkX = 0.44
+      tLArmX = 0.22 - sw * 0.18
+      tRArmX = 0.22 + sw * 0.18
+      tLElbowX = 0.56
+      tRElbowX = 0.56
+    } else if (mode === 'doorReach') {
+      sWalkMove = dampVal(sWalkMove, 0, 12, k)
+      tSpineX = -0.08
+      tSpineY = -0.14
+      tRArmX = -0.92
+      tRArmZ = 0.18
+      tRElbowX = 0.42
+      tLArmX = 0.06
+    } else if (mode === 'talk') {
+      sWalkMove = dampVal(sWalkMove, 0, 10, k)
+      const gWave = Math.sin(time * 2.8)
+      tSpineX = 0.02 + breath * 0.012
+      tHeadX = -0.02 + Math.sin(time * 1.9) * 0.03
+      tHeadY = Math.sin(time * 1.2) * 0.06
+      tRArmX = -0.44 + gWave * 0.14
+      tRElbowX = 0.72 + Math.cos(time * 2.8) * 0.12
+      tLArmX = -0.22 - gWave * 0.08
+      tLElbowX = 0.46
+    } else if (mode === 'deployFly') {
+      // Exact match to hero rig AIRBORNE_DEPLOYMENT pose in src/motion.js so real
+      // armour panels align degree-for-degree around the pilot's body.
+      const p = Math.max(0, Math.min(1, deployPose))
+      sWalkMove = dampVal(sWalkMove, 0, 10, k)
+      tHipsY = T.MathUtils.lerp(0.94, 1.06, p)
+      tHipsXRot = -1.18 * p
+      tSpineX = -0.14 * p
+      tSpineY = 0
+      tHeadX = 1.18 * p
+      tHeadY = 0
+      tLArmX = T.MathUtils.lerp(0.04, -0.32, p)
+      tRArmX = T.MathUtils.lerp(0.04, -0.32, p)
+      tLArmZ = T.MathUtils.lerp(-0.22, -0.56, p)
+      tRArmZ = T.MathUtils.lerp(0.22, 0.56, p)
+      tLArmY = 0.20 * p
+      tRArmY = -0.20 * p
+      tLElbowX = T.MathUtils.lerp(0.24, 0.20, p)
+      tRElbowX = T.MathUtils.lerp(0.24, 0.20, p)
+      tLWristX = -0.42 * p
+      tRWristX = -0.42 * p
+      tLLegX = -0.11 * p
+      tRLegX = -0.05 * p
+      tLKneeX = -0.18 * p
+      tRKneeX = -0.18 * p
+      tLAnkX = -0.48 * p
+      tRAnkX = -0.48 * p
+    } else if (mode === 'climbUp' || mode === 'climbDown') {
+      // Articulated human traversal: reach & plant hands -> raise lead leg & shift weight -> stabilize.
+      sWalkMove = dampVal(sWalkMove, 0, 14, k)
+      const u = Math.max(0, Math.min(1, climbPhase))
+      const plant = Math.sin(Math.min(1, u / 0.58) * Math.PI)
+      const lift = Math.sin(Math.max(0, Math.min(1, (u - 0.14) / 0.68)) * Math.PI)
+      const trail = Math.sin(Math.max(0, Math.min(1, (u - 0.36) / 0.58)) * Math.PI)
+      const down = mode === 'climbDown'
+      tHipsY = 0.94 - (down ? 0.12 : 0.14) * plant + (down ? 0.04 : 0.06) * lift
+      tHipsXRot = (down ? -0.10 : -0.16) * plant
+      tHipsYRot = (down ? 0.06 : -0.08) * lift
+      tHipsZRot = 0.06 * lift
+      tSpineX = (down ? -0.22 : -0.34) * plant
+      tSpineY = -0.08 * lift
+      tHeadX = (down ? -0.28 : 0.24) * plant
+      // Hands reach forward and press flat on the bonnet/roof edge.
+      tLArmX = (down ? -0.55 : -1.08) * plant + 0.04 * (1 - plant)
+      tRArmX = (down ? -0.62 : -0.96) * plant + 0.04 * (1 - plant)
+      tLArmZ = -0.22 - 0.10 * plant
+      tRArmZ = 0.22 + 0.10 * plant
+      tLElbowX = 0.24 + 0.56 * plant
+      tRElbowX = 0.24 + 0.48 * plant
+      tLWristX = 0.04 + 0.44 * plant
+      tRWristX = 0.04 + 0.42 * plant
+      // Alternating high-knee drive onto the vehicle edge, then trailing leg follows cleanly.
+      tLLegX = (down ? 0.38 : 0.98) * lift
+      tLKneeX = -0.045 - (down ? 0.52 : 1.08) * lift
+      tLAnkX = 0.02 + 0.22 * lift
+      tRLegX = (down ? 0.26 : 0.54) * trail - 0.16 * (lift * (1 - trail))
+      tRKneeX = -0.045 - (down ? 0.44 : 0.72) * trail
+      tRAnkX = 0.02 + 0.14 * trail
     } else {
       // Unified continuous stride phase for walk, run, stepOut, and stepIn.
-      // When speed smoothly eases to 0 at exit completion, legs decelerate and plant
-      // cleanly with zero sudden comeback or mid-stride foot snap!
+      // When releasing a movement key, speed decays smoothly AND phase finishes
+      // the active step cleanly toward the nearest planted neutral (k * PI)
+      // instead of snapping legs backward mid-stride!
       const isStepping = mode === 'stepOut' || mode === 'stepIn'
       const refMax = isStepping ? 2.4 : (running ? 7.2 : 4.2)
       const moveTarget = Math.min(1, speed / refMax)
-      sWalkMove = dampVal(sWalkMove, moveTarget, isStepping ? 9.5 : 11, k)
+      const rising = moveTarget > sWalkMove
+      sWalkMove = dampVal(sWalkMove, moveTarget, isStepping ? 7.8 : (rising ? 9.5 : 5.8), k)
       const move = grounded ? sWalkMove : sWalkMove * 0.35
 
-      if (grounded && speed > 0.04) {
-        const freq = isStepping ? 5.6 : (running ? 11.4 : 7.2)
-        phase += k * freq * Math.max(0.28, moveTarget)
+      if (grounded) {
+        if (speed > 0.08) {
+          const freq = isStepping ? 5.6 : (running ? 11.2 : 7.0)
+          phase += k * freq * Math.max(0.32, moveTarget)
+          lastMoveDir = 1
+        } else if (sWalkMove > 0.02) {
+          // Coast FORWARD only to the next planted foot position (Math.ceil, never Math.round)
+          // so the lead leg finishes the step cleanly and NEVER rolls/snaps backward on stop!
+          const targetPhase = Math.ceil(phase / Math.PI) * Math.PI
+          const diff = targetPhase - phase
+          phase += diff * (1 - Math.exp(-k * 9.0)) * lastMoveDir
+        }
       }
 
       const sinP = Math.sin(phase)
       const cosP = Math.cos(phase)
-      const swing = grounded ? sinP * move : Math.sin(time * 9.5) * 0.34
+      // Natural horizontal relaxed falling posture only when genuinely descending fast (-vy > 1.2 m/s),
+      // distinct from short crisp jumps, upright standing, and suit deployment.
+      const fallAmt = !grounded ? Math.min(1, Math.max(0, (-vy - 1.2) / 9.8)) : 0
+      const fallEase = fallAmt * fallAmt * (3 - 2 * fallAmt)
+      const swing = grounded ? sinP * move : Math.sin(time * (4.2 + fallEase * 2.2)) * (0.16 + fallEase * 0.10)
       const idle = Math.max(0, 1 - move)
 
-      const shift = Math.sin(time * 0.72) * 0.016 * idle
-      const airDip = !grounded ? Math.min(0.08, Math.max(-0.04, -vy * 0.008)) : 0
-      tHipsY = 0.94 + (grounded ? Math.abs(cosP) * (isStepping ? 0.026 : 0.046) * move + breath * 0.004 * idle : 0.04 + airDip)
-      tHipsYRot = -sinP * (isStepping ? 0.065 : 0.085) * move
-      tHipsZRot = sinP * (isStepping ? 0.024 : 0.032) * move + shift * 0.8
+      // Pelvis: double-frequency vertical gait bounce, subtle yaw & coronal tilt, idle weight shift.
+      const shift = Math.sin(time * 0.72) * 0.015 * idle
+      const airDip = !grounded ? Math.min(0.10, Math.max(-0.04, -vy * 0.008)) : 0
+      const gaitDrop = grounded ? (1 - Math.abs(cosP)) * (isStepping ? 0.018 : running ? 0.048 : 0.028) * move : 0
+      tHipsY = 0.94 - gaitDrop + (grounded ? breath * 0.003 * idle : airDip)
+      tHipsXRot = !grounded ? (-1.12 * fallEase + Math.sin(time * 3.1) * 0.055 * fallEase - 0.14 * (1 - fallEase)) : 0
+      tHipsYRot = -sinP * (isStepping ? 0.07 : running ? 0.115 : 0.085) * move
+      tHipsZRot = sinP * (isStepping ? 0.026 : 0.036) * move + shift * 0.8 + clampBank(turnRate * 0.03) + (!grounded ? Math.cos(time * 2.6) * 0.07 * fallEase : 0)
 
-      const stepLean = mode === 'stepOut' ? -0.07 * move : mode === 'stepIn' ? -0.05 * move : 0
-      const baseLean = (running ? -0.17 : -0.055) * move + stepLean + slopePitch * 0.28
-      tSpineX = baseLean + 0.022 * idle + breath * 0.014 * idle
-      tSpineY = sinP * (running ? 0.13 : 0.085) * move + Math.sin(time * 0.52) * 0.024 * idle
-      tSpineZ = -shift * 0.65
-      tHeadX = (running ? 0.06 : 0.02) * move - breath * 0.010 * idle
-      tHeadY = -sinP * 0.055 * move + Math.sin(time * 0.44) * 0.030 * idle
+      // Spine counter-rotation against pelvis + natural lean into acceleration/run/slope.
+      const stepLean = (mode === 'stepOut' ? -0.055 : mode === 'stepIn' ? -0.045 : 0) * sWalkMove
+      const baseLean = (running ? -0.15 : -0.045) * move + stepLean + slopePitch * 0.28
+      tSpineX = baseLean + 0.018 * idle + breath * 0.012 * idle - fallEase * 0.18
+      tSpineY = sinP * (running ? 0.16 : 0.105) * move + Math.sin(time * 0.52) * 0.022 * idle
+      tSpineZ = -shift * 0.65 - sinP * 0.022 * move + clampBank(-turnRate * 0.035)
 
-      const legAmp = (isStepping ? 0.46 : (running ? 0.88 : 0.56)) * (heavySurface ? 0.90 : 1.0)
-      tLLegX = swing * legAmp
-      tRLegX = -swing * legAmp
-      tLKneeX = grounded ? -Math.max(0, -Math.sin(phase + 0.62)) * legAmp * (heavySurface ? 1.12 : 0.92) : -0.52 - Math.max(0, -vy * 0.02)
-      tRKneeX = grounded ? -Math.max(0, Math.sin(phase + 0.62)) * legAmp * (heavySurface ? 1.12 : 0.92) : -0.34
-      tLAnkX = grounded ? Math.sin(phase - 0.55) * 0.20 * move : -0.22
-      tRAnkX = grounded ? -Math.sin(phase - 0.55) * 0.20 * move : -0.16
+      // Head stabilization: keeps gaze level and counter-rotates subtly against torso twist.
+      tHeadX = (running ? 0.09 : 0.03) * move - breath * 0.009 * idle - slopePitch * 0.15 + fallEase * 0.86
+      tHeadY = -sinP * 0.065 * move + Math.sin(time * 0.44) * 0.028 * idle
+      tHeadZ = sinP * 0.015 * move
 
-      const armAmp = isStepping ? 0.34 : (running ? 0.78 : 0.44)
+      // Legs: alternating swing, soft micro-bent knee at stance (never rigid straight!),
+      // crisp heel-to-toe ankle roll coupled directly to stride phase.
+      const legAmp = (isStepping ? 0.46 : (running ? 0.86 : 0.56)) * (heavySurface ? 0.90 : 1.0)
+      const kneeBase = -0.045 * idle - 0.06 * move
+      tLLegX = grounded ? swing * legAmp : -0.12 * fallEase + swing * 0.45
+      tRLegX = grounded ? -swing * legAmp : -0.06 * fallEase - swing * 0.45
+      tLKneeX = grounded
+        ? kneeBase - Math.max(0, -Math.sin(phase + 0.58)) * legAmp * (heavySurface ? 1.15 : 0.94) - Math.max(0, Math.cos(phase)) * 0.14 * move
+        : -0.34 - 0.18 * fallEase
+      tRKneeX = grounded
+        ? kneeBase - Math.max(0, Math.sin(phase + 0.58)) * legAmp * (heavySurface ? 1.15 : 0.94) - Math.max(0, -Math.cos(phase)) * 0.14 * move
+        : -0.26 - 0.12 * fallEase
+      // Heel strike (+dorsiflex) -> flat -> toe push-off (-plantarflex).
+      tLAnkX = grounded ? (Math.sin(phase - 0.42) * 0.24 + Math.max(0, -sinP) * 0.10) * move + 0.02 * idle : -0.24
+      tRAnkX = grounded ? (-Math.sin(phase - 0.42) * 0.24 + Math.max(0, sinP) * 0.10) * move + 0.02 * idle : -0.18
+
+      // Arms: opposite phase to legs, natural shoulder protraction/retraction,
+      // smooth elbow lag & articulated wrist follow-through.
+      const armAmp = isStepping ? 0.34 : (running ? 0.78 : 0.46)
       const surfaceFlare = heavySurface ? 0.07 : 0
-      const airFlare = !grounded ? 0.36 + Math.min(0.28, Math.abs(vy) * 0.03) : 0
-      const flare = 0.22 + (running ? 0.08 : 0.038) * move + breath * 0.014 * idle + surfaceFlare + airFlare
-      tLArmX = 0.04 * idle - swing * armAmp + (!grounded ? 0.26 : 0)
-      tRArmX = 0.04 * idle + swing * armAmp + (!grounded ? 0.20 : 0)
+      const airFlare = !grounded ? 0.28 + 0.34 * fallEase : 0
+      const flare = 0.22 + (running ? 0.08 : 0.042) * move + breath * 0.012 * idle + surfaceFlare + airFlare
+      tLArmX = 0.04 * idle - swing * armAmp + (!grounded ? -0.18 * fallEase + 0.12 * (1 - fallEase) : 0)
+      tRArmX = 0.04 * idle + swing * armAmp + (!grounded ? -0.14 * fallEase + 0.10 * (1 - fallEase) : 0)
+      tLArmY = -swing * 0.14 * move + (!grounded ? 0.16 * fallEase : 0)
+      tRArmY = -swing * 0.14 * move - (!grounded ? 0.16 * fallEase : 0)
       tLArmZ = -flare
       tRArmZ = flare
-      tLElbowX = 0.24 + Math.max(0, -swing) * armAmp * 0.72 + (running ? 0.46 : 0) * move + (!grounded ? 0.42 : 0)
-      tRElbowX = 0.24 + Math.max(0, swing) * armAmp * 0.72 + (running ? 0.46 : 0) * move + (!grounded ? 0.36 : 0)
+      tLElbowX = 0.24 + Math.max(0, -swing) * armAmp * 0.72 + (running ? 0.50 : 0.12) * move + (!grounded ? 0.32 + 0.16 * fallEase : 0)
+      tRElbowX = 0.24 + Math.max(0, swing) * armAmp * 0.72 + (running ? 0.50 : 0.12) * move + (!grounded ? 0.28 + 0.14 * fallEase : 0)
+      tLWristX = Math.sin(phase - 0.35) * 0.14 * move + 0.05 * idle - 0.18 * fallEase
+      tRWristX = -Math.sin(phase - 0.35) * 0.14 * move + 0.05 * idle - 0.18 * fallEase
 
       // Instinctive active-balance arm windmilling & asymmetrical torso recovery during STUMBLE!
       if (stumble > 0.02) {
         const w = Math.sin(time * 17.5)
         const c = Math.cos(time * 14.0)
-        tHipsY -= 0.07 * stumble
+        tHipsY -= 0.08 * stumble
         tSpineX += (-0.28 + c * 0.14) * stumble
-        tSpineZ += w * 0.20 * stumble
+        tSpineZ += w * 0.22 * stumble
         tHeadX += 0.18 * stumble
         tLArmZ -= (0.48 + w * 0.28) * stumble
         tRArmZ += (0.48 - w * 0.28) * stumble
@@ -1302,9 +1441,21 @@ export function createPilotRig(scene) {
         tLKneeX -= 0.24 * stumble
         tRKneeX -= 0.18 * stumble
       }
+      if (landing > 0.01 && grounded) {
+        // Natural landing knee absorb paired with automatic sole-contact lock below.
+        const lAmt = Math.min(1, landing)
+        tSpineX -= 0.18 * lAmt
+        tLKneeX -= 0.42 * lAmt
+        tRKneeX -= 0.38 * lAmt
+        tLLegX += 0.20 * lAmt
+        tRLegX += 0.18 * lAmt
+        tLArmZ -= 0.16 * lAmt
+        tRArmZ += 0.16 * lAmt
+      }
     }
 
     sHipsY = dampVal(sHipsY, tHipsY, blend, k)
+    sHipsXRot = dampVal(sHipsXRot, tHipsXRot, blend, k)
     sHipsYRot = dampVal(sHipsYRot, tHipsYRot, blend, k)
     sHipsZRot = dampVal(sHipsZRot, tHipsZRot, blend, k)
     sSpineX = dampVal(sSpineX, tSpineX, blend, k)
@@ -1312,12 +1463,17 @@ export function createPilotRig(scene) {
     sSpineZ = dampVal(sSpineZ, tSpineZ, blend, k)
     sHeadX = dampVal(sHeadX, tHeadX, blend, k)
     sHeadY = dampVal(sHeadY, tHeadY, blend, k)
+    sHeadZ = dampVal(sHeadZ, tHeadZ, blend, k)
     sLArmX = dampVal(sLArmX, tLArmX, blend, k)
+    sLArmY = dampVal(sLArmY, tLArmY, blend, k)
     sLArmZ = dampVal(sLArmZ, tLArmZ, blend, k)
     sLElbowX = dampVal(sLElbowX, tLElbowX, blend, k)
+    sLWristX = dampVal(sLWristX, tLWristX, blend, k)
     sRArmX = dampVal(sRArmX, tRArmX, blend, k)
+    sRArmY = dampVal(sRArmY, tRArmY, blend, k)
     sRArmZ = dampVal(sRArmZ, tRArmZ, blend, k)
     sRElbowX = dampVal(sRElbowX, tRElbowX, blend, k)
+    sRWristX = dampVal(sRWristX, tRWristX, blend, k)
     sLLegX = dampVal(sLLegX, tLLegX, blend, k)
     sLKneeX = dampVal(sLKneeX, tLKneeX, blend, k)
     sLAnkX = dampVal(sLAnkX, tLAnkX, blend, k)
@@ -1326,17 +1482,19 @@ export function createPilotRig(scene) {
     sRAnkX = dampVal(sRAnkX, tRAnkX, blend, k)
 
     hips.position.set(0, sHipsY, 0)
-    hips.rotation.set(0, sHipsYRot, sHipsZRot)
+    hips.rotation.set(sHipsXRot, sHipsYRot, sHipsZRot)
     spine.rotation.set(sSpineX, sSpineY, sSpineZ)
-    head.rotation.set(sHeadX, sHeadY, 0)
+    head.rotation.set(sHeadX, sHeadY, sHeadZ)
 
     const chestScale = 1 + breath * 0.011
     spine.scale.set(1 + (chestScale - 1) * 0.45, 1, chestScale)
 
-    leftArm.shoulder.rotation.set(sLArmX, 0, sLArmZ)
-    rightArm.shoulder.rotation.set(sRArmX, 0, sRArmZ)
+    leftArm.shoulder.rotation.set(sLArmX, sLArmY, sLArmZ)
+    rightArm.shoulder.rotation.set(sRArmX, sRArmY, sRArmZ)
     leftArm.elbow.rotation.set(sLElbowX, 0, 0.06)
     rightArm.elbow.rotation.set(sRElbowX, 0, -0.06)
+    if (leftArm.wrist) leftArm.wrist.rotation.x = sLWristX
+    if (rightArm.wrist) rightArm.wrist.rotation.x = sRWristX
 
     leftLeg.hip.rotation.set(sLLegX, 0.04, -0.025)
     rightLeg.hip.rotation.set(sRLegX, -0.04, 0.025)
@@ -1344,6 +1502,50 @@ export function createPilotRig(scene) {
     rightLeg.knee.rotation.x = sRKneeX
     leftLeg.ankle.rotation.x = sLAnkX
     rightLeg.ankle.rotation.x = sRAnkX
+
+    // Zero-GC exact two-foot boot-sole contact lock in root-local space.
+    // Guarantees the lowest sole corner sits flush at y = 0 relative to pilotPos.y
+    // across standing, idle, walking, running, turning, stepping, and landing.
+    if (grounded && mode !== 'sit' && mode !== 'deployFly' && mode !== 'climbUp' && mode !== 'climbDown') {
+      const minY = computeLowestSoleY()
+      const corr = Math.max(-0.28, Math.min(0.28, -minY))
+      hips.position.y += corr
+    }
+  }
+
+  const _mHips = new T.Matrix4()
+  const _mJoint = new T.Matrix4()
+  const _mLeg = new T.Matrix4()
+  const _solePt = new T.Vector3()
+  const _soleCorners = [
+    [-0.057, -0.070, 0.082],
+    [0.057, -0.070, 0.082],
+    [-0.057, -0.070, -0.182],
+    [0.057, -0.070, -0.182],
+  ]
+
+  function computeLowestSoleY() {
+    hips.updateMatrix()
+    _mHips.copy(hips.matrix)
+    let minY = Infinity
+    for (const leg of [leftLeg, rightLeg]) {
+      leg.hip.updateMatrix()
+      leg.knee.updateMatrix()
+      leg.ankle.updateMatrix()
+      _mLeg.multiplyMatrices(_mHips, leg.hip.matrix)
+      _mJoint.multiplyMatrices(_mLeg, leg.knee.matrix)
+      _mLeg.multiplyMatrices(_mJoint, leg.ankle.matrix)
+      for (let i = 0; i < 4; i++) {
+        const c = _soleCorners[i]
+        _solePt.set(c[0], c[1], c[2]).applyMatrix4(_mLeg)
+        if (_solePt.y < minY) minY = _solePt.y
+      }
+    }
+    return Number.isFinite(minY) ? minY : 0
+  }
+
+  function clampBank(v) {
+    return v < -0.14 ? -0.14 : v > 0.14 ? 0.14 : v
   }
 
   return { root, hips, spine, head, leftArm, rightArm, leftLeg, rightLeg, setPalette, pose, applyPhysics }

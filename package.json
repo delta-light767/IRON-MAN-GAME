@@ -12,7 +12,7 @@
     "build:test": "node scripts/build.mjs --test",
     "test": "node scripts/test.mjs",
     "test:browser": "node scripts/test.mjs --browser",
-    "start": "node scripts/serve.mjs",
+    "start": "node server.mjs",
     "dev": "node server.mjs",
     "lint": "node scripts/verify.mjs",
     "check": "node scripts/verify.mjs"

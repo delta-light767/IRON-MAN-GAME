@@ -1,11 +1,11 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>AEGIS</title><style>/*STYLE*/</style></head>
+<title>mRNA (message of DNA)</title><meta name="description" content="mRNA (message of DNA) — Open-world 3D flight and ground sandbox in Nova Coast."><style>/*STYLE*/</style></head>
 <body data-mode="boot">
 <canvas id="game"></canvas>
 <output id="meter19" hidden aria-live="off"></output>
 <svg aria-hidden="true" style="position:absolute;width:0;height:0"><defs>
- <symbol id="i-wing" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="m12 2 4.5 5.2L12 12 7.5 7.2ZM0 5l5 1 7 8 7-8 5-1-2 4-2 .4-8 10-8-10L2 9Z"/></symbol>
+ <symbol id="i-wing" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 3c0 5 12 5 12 9s-12 4-12 9M18 3c0 5-12 5-12 9s12 4 12 9M8 7h8M9 12h6M8 17h8"/></symbol>
  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m8 4 8 8-8 8" stroke-width="2.2"/></symbol>
  <symbol id="i-flight" viewBox="0 0 24 24"><path d="M12 2.5 22 20l-10-4.5L2 20 12 2.5Zm0 7v6"/></symbol>
  <symbol id="i-badge" viewBox="0 0 24 24"><path d="M12 2 3.8 5.5V12c0 3.4 3.1 6.7 8.2 10 5.1-3.3 8.2-6.6 8.2-10V5.5ZM8 10l4-2.5 4 2.5m-8 4 4-2.5 4 2.5"/></symbol>
@@ -32,7 +32,7 @@
 <div id="vignette"></div><div id="flash"></div>
 <main id="menu">
  <header>
-  <div class="brand"><svg aria-hidden="true"><use href="#i-wing"/></svg><span>AEGIS</span></div>
+  <div class="brand"><svg aria-hidden="true"><use href="#i-wing"/></svg><span>mRNA <small>(message of DNA)</small></span></div>
   <div class="tools">
    <button id="settingsOpen" title="Settings [,]" aria-label="Settings" aria-haspopup="dialog" aria-controls="settings32"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.6 2.8 1.8 1 2.7-.85 2 3.5-2.1 2v3.1l2.1 2-2 3.5-2.7-.85-1.8 1L14 22h-4l-.6-2.8-1.8-1-2.7.85-2-3.5 2.1-2v-3.1l-2.1-2 2-3.5 2.7.85 1.8-1Z"/><circle cx="12" cy="12" r="3.3"/></svg></button>
    <button id="pauseSettings" class="paused" title="Settings [,]" aria-label="Settings" aria-haspopup="dialog" aria-controls="settings32"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2h4l.6 2.8 1.8 1 2.7-.85 2 3.5-2.1 2v3.1l2.1 2-2 3.5-2.7-.85-1.8 1L14 22h-4l-.6-2.8-1.8-1-2.7.85-2-3.5 2.1-2v-3.1l-2.1-2 2-3.5 2.7.85 1.8-1Z"/><circle cx="12" cy="12" r="3.3"/></svg></button>
@@ -49,7 +49,7 @@
   </div>
  </header>
  <section class="intro">
-  <h1 aria-label="AEGIS"><!--WORDMARK--></h1>
+  <h1 aria-label="mRNA (message of DNA)"><!--WORDMARK--></h1>
   <dl class="stats">
    <div><dt>Top speed</dt><dd><b id="boostStat"></b> km/h</dd></div>
    <div><dt>Impact</dt><dd><b id="forceStat"></b> ×</dd></div>
@@ -118,18 +118,106 @@
  </div>
  <aside id="coach" hidden role="status"></aside>
  <div id="hints">
-   <div><span>Space</span> Lift <span>Shift</span> Boost <span>U</span> Loop <span>V</span> Flip <span>H</span> Controls &amp; tricks</div>
+   <div><span>Space</span> Lift <span>Shift</span> Boost <span>U</span> Loop <span>V</span> Helmet <span>H</span> Controls &amp; tricks</div>
    <div><span>J</span> Strike <span>K</span> Guard <span>L</span> Dodge <span>Tab</span> Focus <span>H</span> Controls &amp; tricks</div>
   </div>
  <div id="status" role="status"></div>
 </div>
 <div id="interactPrompt" hidden><kbd>E</kbd><span></span></div>
+<aside id="npcDialog" hidden role="dialog" aria-live="polite">
+ <div class="npc-dlg-head"><strong id="npcDlgName"></strong><small id="npcDlgRole"></small></div>
+ <p id="npcDlgLine"></p>
+ <div class="npc-dlg-foot"><button type="button" id="npcDlgClose">Close <kbd>E</kbd></button></div>
+</aside>
 <div id="helmetHud" hidden aria-hidden="true">
  <div class="hlm-frame"></div>
- <div class="hlm-top"><span id="hlmSuit">AEGIS</span><b id="hlmHeading">000° N</b><span id="hlmMode">GROUNDED</span></div>
- <div class="hlm-side hlm-left"><div><small>ALTITUDE</small><b id="hlmAlt">0 m</b></div><div><small>SPEED</small><b id="hlmSpeed">0 km/h</b></div></div>
- <div class="hlm-side hlm-right"><div><small>POWER</small><b id="hlmPower">100%</b></div><div><small>ARMOR</small><b id="hlmHp">100%</b></div></div>
- <div class="hlm-bottom"><span id="hlmNav">NOVA COAST</span> &middot; <span>B CAM</span> &middot; <span>E EXIT</span></div>
+ <div class="hlm-visor-arcs" aria-hidden="true"></div>
+ <div class="hlm-top">
+  <span id="hlmSuit">mRNA</span>
+  <span class="hlm-sep"></span>
+  <b id="hlmHeading">000° N</b>
+  <span class="hlm-sep"></span>
+  <span id="hlmMode">GROUNDED</span>
+ </div>
+
+ <div id="hlmAlerts" class="hlm-alerts"></div>
+
+ <div id="hlmCenter" class="hlm-center">
+  <div id="hlmHorizon" class="hlm-horizon">
+   <div class="hlm-pitch-ladder" id="hlmPitchLadder">
+    <span class="pl-rung pl-hi"><i>+20</i></span>
+    <span class="pl-rung pl-mid"><i>+10</i></span>
+    <span class="pl-rung pl-zero"></span>
+    <span class="pl-rung pl-mid"><i>-10</i></span>
+    <span class="pl-rung pl-hi"><i>-20</i></span>
+   </div>
+  </div>
+  <div id="hlmReticle" class="hlm-reticle">
+   <div class="hlm-ret-ring"></div>
+   <div class="hlm-ret-spin"></div>
+   <div class="hlm-ret-dot"></div>
+   <div class="hlm-ret-tag">
+    <span id="hlmRetName"></span>
+    <b id="hlmRetDist"></b>
+   </div>
+  </div>
+ </div>
+
+ <aside id="hlmLeftPanel" class="hlm-side hlm-left">
+  <div class="hlm-hdr">TARGET &amp; SCAN <span id="hlmScanState" class="hlm-chip">IDLE</span></div>
+  <div class="hlm-target-box">
+   <svg id="hlmWireSvg" viewBox="0 0 100 72" class="hlm-wire" aria-hidden="true">
+    <path id="hlmWirePath" d="M50 18 L82 40 L50 62 L18 40 Z"/>
+   </svg>
+   <div class="hlm-target-meta">
+    <b id="hlmTgtName">NO TARGET</b>
+    <small id="hlmTgtClass">POINT TO ACQUIRE</small>
+    <div class="hlm-kv"><span>DIST</span><em id="hlmTgtDist">--</em></div>
+    <div class="hlm-kv"><span>INFO</span><em id="hlmTgtDetail">--</em></div>
+   </div>
+  </div>
+  <div class="hlm-scan-track"><div id="hlmScanFill" class="hlm-scan-fill"></div></div>
+
+  <div id="hlmNavSection" class="hlm-section">
+   <div class="hlm-hdr">NAVIGATION</div>
+   <div class="hlm-grid">
+    <div><small>POS X / Z</small><b id="hlmCoords">0 / 0</b></div>
+    <div><small>GROUND</small><b id="hlmGround">0 m</b></div>
+    <div><small>WAYPOINT</small><b id="hlmNav">NOVA COAST</b></div>
+    <div><small>TERRAIN</small><b id="hlmTerrain">CONCRETE</b></div>
+   </div>
+  </div>
+ </aside>
+
+ <aside id="hlmRightPanel" class="hlm-side hlm-right">
+  <div class="hlm-hdr">SUIT SYSTEMS <span id="hlmHelmetStat" class="hlm-chip on">ACTIVE</span></div>
+  <div class="hlm-grid">
+   <div><small>POWER</small><b id="hlmPower">100%</b></div>
+   <div><small>ARMOR</small><b id="hlmHp">100%</b></div>
+   <div><small>REPULSORS</small><b id="hlmRepulsor">STANDBY</b></div>
+   <div><small>STABILIZER</small><b id="hlmStab">GROUNDED</b></div>
+  </div>
+  <div class="hlm-bar"><div id="hlmPowerBar"></div></div>
+
+  <div id="hlmFlightSection" class="hlm-section">
+   <div class="hlm-hdr">FLIGHT TELEMETRY</div>
+   <div class="hlm-grid">
+    <div><small>ALTITUDE</small><b id="hlmAlt">0 m</b></div>
+    <div><small>SPEED</small><b id="hlmSpeed">0 km/h</b></div>
+    <div><small>V-SPEED</small><b id="hlmVSpeed">0.0 m/s</b></div>
+    <div><small>ASSEMBLY</small><b id="hlmAsm">SEALED</b></div>
+   </div>
+  </div>
+ </aside>
+
+ <div class="hlm-controls" id="hlmControls">
+  <button type="button" id="hlmBtnLock" title="Lock / deselect target"><span>LOCK</span><kbd>TAB</kbd></button>
+  <button type="button" id="hlmBtnScan" title="Toggle live object scan"><span>SCAN</span><kbd>Z</kbd></button>
+  <button type="button" id="hlmBtnNav" title="Toggle navigation block" class="on"><span>NAV</span></button>
+  <button type="button" id="hlmBtnFlt" title="Toggle flight telemetry" class="on"><span>FLT</span></button>
+  <button type="button" id="hlmBtnHud" title="Toggle holographic overlay"><span>HUD</span></button>
+  <button type="button" id="hlmBtnCam" title="Toggle third-person camera"><span>CAM</span><kbd>V</kbd></button>
+ </div>
 </div>
 <section id="ko" role="dialog" aria-modal="true" aria-labelledby="koTitle">
  <div><h2 id="koTitle">Armor offline</h2><p>Press <kbd>R</kbd> to restart the encounter.</p>

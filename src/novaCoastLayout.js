@@ -33,8 +33,12 @@ export const NOVA_VEHICLE_SPOTS = Object.freeze([
   { id: 'nc_suv_1',    kind: 3, label: 'Bay Utility',     x: 1510, z: -40, yaw: Math.PI,        color: 0x2f8564 },
   { id: 'nc_coupe_2',  kind: 0, label: 'Beacon GT',       x: 1260, z: -240, yaw: -Math.PI * 0.5, color: 0xf2f5f9 },
   { id: 'nc_suv_2',    kind: 3, label: 'Port Rover',      x: 1012, z: 432, yaw: 0,              color: 0xd97a26 },
-  { id: 'aegis_car_1', kind: 0, label: 'Metro Coupe',     x: 12,   z: 312, yaw: Math.PI * 0.5,  color: 0xc93b3b },
+  { id: 'nc_truck_1',  kind: 4, label: 'Coastal Pickup',  x: 1002, z: 274, yaw: -Math.PI * 0.5, color: 0x3b638c },
+  { id: 'nc_moto_1',   kind: 5, label: 'Bay Cruiser',     x: 1018, z: 302, yaw: -Math.PI * 0.5, color: 0xd43b30 },
+  { id: 'aegis_car_1', kind: 0, label: 'Metro Coupe',     x: 12,   z: 306, yaw: Math.PI * 0.5,  color: 0xc93b3b },
   { id: 'aegis_car_2', kind: 2, label: 'City Taxi',       x: -12,  z: 300, yaw: -Math.PI * 0.5, color: 0xf0be28 },
+  { id: 'aegis_car_3', kind: 3, label: 'Downtown SUV',    x: -18,  z: 294, yaw: Math.PI * 0.5,  color: 0x2c785c },
+  { id: 'aegis_car_4', kind: 4, label: 'Harbor Pickup',   x: -32,  z: 294, yaw: Math.PI * 0.5,  color: 0x3b638c },
 ])
 
 export function isOnNovaBridge(x, z) {
@@ -58,6 +62,10 @@ export function isNovaLand(x, z) {
   return true
 }
 
+const NOVA_ROADS_X = Object.freeze([980, 1140, 1300, 1460, 1620, 1780])
+const NOVA_ROADS_Z = Object.freeze([-420, -248, -72, 112, 296, 468])
+const ROAD_HALF_W = 9
+
 export function novaGroundHeight(x, z) {
   const bridge = isOnNovaBridge(x, z)
   if (bridge) {
@@ -71,8 +79,20 @@ export function novaGroundHeight(x, z) {
     const t = Math.max(0, Math.min(1, (-472 - z) / 88))
     return NOVA_BOUNDS.streetY - t * 2.2
   }
-  // Civic Plaza subtle raised promenade.
+  // Civic Plaza subtle raised promenade (BoxGeometry h=0.14 centered y=0.07 -> top 0.14).
   if (x > 1304 && x < 1424 && z > 152 && z < 256) return 0.14
+  // Exact rendered road tops in src/novaCoast.js:
+  // roadsZ: h=0.06 centered y=0.035 -> top 0.065; roadsX: h=0.06 centered y=0.03 -> top 0.06.
+  if (x >= NOVA_BOUNDS.minX + 30 && x <= NOVA_BOUNDS.maxX - 30) {
+    for (let i = 0; i < NOVA_ROADS_Z.length; i++) {
+      if (Math.abs(z - NOVA_ROADS_Z[i]) <= ROAD_HALF_W) return 0.065
+    }
+  }
+  if (z >= NOVA_BOUNDS.minZ + 40 && z <= NOVA_BOUNDS.maxZ - 40) {
+    for (let i = 0; i < NOVA_ROADS_X.length; i++) {
+      if (Math.abs(x - NOVA_ROADS_X[i]) <= ROAD_HALF_W) return 0.06
+    }
+  }
   return NOVA_BOUNDS.streetY
 }
 

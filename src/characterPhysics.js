@@ -132,6 +132,8 @@ export function createCharacterPhysics() {
   let sleeping = false
   let sleepTimer = 0
   let recoveryKind = 'prone' // 'prone' | 'supine' | 'side'
+  let fallStage = 'none'     // 'none' | 'balance' | 'falling' | 'impact' | 'settled' | 'recovery'
+  let lastImpactStrength = 0
   let lastSurface = SURFACES.concrete
   let impactEvents = []
   let rootYaw = 0
@@ -176,6 +178,8 @@ export function createCharacterPhysics() {
     stumbleStrength = 0
     airSpinX = 0; airSpinZ = 0
     sleeping = false; sleepTimer = 0
+    fallStage = 'none'
+    lastImpactStrength = 0
     accum = 0
     fallPeakHeight = y
     impactEvents.length = 0
@@ -243,7 +247,24 @@ export function createCharacterPhysics() {
     const rx = fx * Math.cos(jitter) - fz * Math.sin(jitter)
     const rz = fx * Math.sin(jitter) + fz * Math.cos(jitter)
 
-    if (reason === 'trip') {
+    const rightX = Math.cos(yaw)
+    const rightZ = -Math.sin(yaw)
+
+    if (reason === 'backward') {
+      // Backward loss-of-balance: feet slip forward while torso rotates backward onto spine.
+      applyImpulse(-rx * 115 * power, 36 * power, -rz * 115 * power, 'chest', 0.42)
+      applyImpulse(rx * 88 * power, 22 * power, rz * 88 * power, 'lFoot', 0.30)
+      applyImpulse(rx * 88 * power, 22 * power, rz * 88 * power, 'rFoot', 0.30)
+      airSpinX = -2.5 * power
+      airSpinZ = (rand() - 0.5) * 1.1
+    } else if (reason === 'left' || reason === 'right') {
+      // Lateral knock/collapse to pilot's left or right shoulder & hip.
+      const sign = reason === 'left' ? -1 : 1
+      applyImpulse(rightX * sign * 135 * power, 34 * power, rightZ * sign * 135 * power, 'chest', 0.40)
+      applyImpulse(rightX * sign * 75 * power, 18 * power, rightZ * sign * 75 * power, 'pelvis', 0.32)
+      airSpinX = (rand() - 0.5) * 0.8
+      airSpinZ = -sign * 2.4 * power
+    } else if (reason === 'forward' || reason === 'trip') {
       // Forward chest-heavy trip: legs catch behind while torso pitches forward!
       applyImpulse(rx * 115 * power, 28 * power, rz * 115 * power, 'chest', 0.42)
       applyImpulse(-rx * 65 * power, 16 * power, -rz * 65 * power, 'lFoot', 0.25)
@@ -268,7 +289,8 @@ export function createCharacterPhysics() {
       airSpinX = 1.8 * power
       airSpinZ = (rand() - 0.5) * 1.4
     }
-    ragdollBlend = Math.max(ragdollBlend, 0.25)
+    fallStage = 'balance'
+    ragdollBlend = Math.max(ragdollBlend, 0.22)
     enterState(CHAR_STATES.RAGDOLL)
     return true
   }
@@ -297,6 +319,7 @@ export function createCharacterPhysics() {
     if (Number.isFinite(bodyYaw) && Math.hypot(head.x - pelvis.x, head.z - pelvis.z) > 0.15) {
       rootYaw = bodyYaw
     }
+    fallStage = 'recovery'
     enterState(CHAR_STATES.RECOVERY)
   }
 
@@ -516,9 +539,15 @@ export function createCharacterPhysics() {
     rootPos.y = Math.max(surfHere.y - (surfHere.surface?.sink ?? 0), pelvis.y - 0.14)
     rootPos.z = pelvis.z
 
+    if (maxImpact > 3.0) {
+      lastImpactStrength = Math.max(lastImpactStrength, clamp((maxImpact - 2.2) / 9.0, 0, 1))
+    }
     if (maxImpact > 4.2 && state === CHAR_STATES.RAGDOLL) {
       state = CHAR_STATES.IMPACT
+      fallStage = 'impact'
       stateTime = 0
+    } else if (sleeping) {
+      fallStage = 'settled'
     }
   }
 
@@ -536,6 +565,7 @@ export function createCharacterPhysics() {
     impactEvents.length = 0
     const clampedDt = Math.min(0.06, Math.max(0.001, dt || FIXED_DT))
     stateTime += clampedDt
+    lastImpactStrength = Math.max(0, lastImpactStrength - clampedDt * 2.2)
 
     // Query surface right beneath pilot.
     const surfInfo = sampleSurface(anchorPos.x, anchorPos.z, anchorPos.y)
@@ -543,6 +573,7 @@ export function createCharacterPhysics() {
 
     // 1. NORMAL / STUMBLE / AIRBORNE (animation-led hybrid phase)
     if (state === CHAR_STATES.NORMAL || state === CHAR_STATES.STUMBLE || state === CHAR_STATES.LOSS_OF_SUPPORT || state === CHAR_STATES.AIRBORNE) {
+      fallStage = state === CHAR_STATES.STUMBLE ? 'balance' : (state === CHAR_STATES.AIRBORNE || state === CHAR_STATES.LOSS_OF_SUPPORT ? 'falling' : 'none')
       ragdollBlend = Math.max(0, ragdollBlend - clampedDt * 4.5)
       rootPos.x = anchorPos.x; rootPos.y = anchorPos.y; rootPos.z = anchorPos.z
       rootYaw = anchorYaw
@@ -603,6 +634,7 @@ export function createCharacterPhysics() {
 
     // 2. RAGDOLL / IMPACT (physics-driven fixed-timestep simulation)
     if (state === CHAR_STATES.RAGDOLL || state === CHAR_STATES.IMPACT) {
+      if (state === CHAR_STATES.RAGDOLL && fallStage === 'balance' && stateTime > 0.18) fallStage = 'falling'
       ragdollBlend = Math.min(1, ragdollBlend + clampedDt * 6.5)
       accum += clampedDt
       while (accum >= FIXED_DT) {
@@ -613,9 +645,10 @@ export function createCharacterPhysics() {
       const speed = Math.hypot(pelvis.vx, pelvis.vy, pelvis.vz)
       if (state === CHAR_STATES.IMPACT && stateTime > 0.25) {
         state = CHAR_STATES.RAGDOLL
+        fallStage = sleeping ? 'settled' : 'falling'
         stateTime = 0
       }
-      const minRest = wishStandUp ? 0.45 : 1.05
+      const minRest = wishStandUp ? 0.55 : 1.15
       if ((sleeping || speed < 0.45) && stateTime > minRest) {
         startRecovery()
       }
@@ -652,6 +685,8 @@ export function createCharacterPhysics() {
       stumbleStrength,
       sleeping,
       recoveryKind,
+      fallStage,
+      lastImpactStrength,
       surface: lastSurface,
       rootPos: { x: rootPos.x, y: rootPos.y, z: rootPos.z },
       rootYaw,
@@ -672,6 +707,8 @@ export function createCharacterPhysics() {
     get stumbleStrength() { return stumbleStrength },
     get sleeping() { return sleeping },
     get recoveryKind() { return recoveryKind },
+    get fallStage() { return fallStage },
+    get lastImpactStrength() { return lastImpactStrength },
     get surface() { return lastSurface },
     get rootPos() { return rootPos },
     get rootYaw() { return rootYaw },

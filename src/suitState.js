@@ -8,7 +8,17 @@ export const SUIT_STATES = Object.freeze({
   UNSUITED: 'UNSUITED',
   ENTERING: 'ENTERING',
   DRIVING: 'DRIVING',
+  AIRBORNE_DEPLOYMENT: 'AIRBORNE_DEPLOYMENT',
+  GROUNDED_SUMMON: 'GROUNDED_SUMMON',
 })
+
+// Grounded Mark VII compressed suit summoning (`*` key while firmly on ground).
+// Pod visibly flies in -> lands & mechanically unfolds -> hands off automatically
+// to the existing `ENTERING` (SuitUp + helmet-closes-last) sequence with NO E press.
+export const GROUNDED_SUMMON_FLY_DURATION = 1.25
+export const GROUNDED_SUMMON_UNFOLD_DURATION = 0.55
+export const GROUNDED_SUMMON_TOTAL_DURATION = GROUNDED_SUMMON_FLY_DURATION + GROUNDED_SUMMON_UNFOLD_DURATION
+export const GROUNDED_SUMMON_LAND_DIST = 1.45
 
 export const MAX_EXIT_SPEED = 4.5
 export const SUIT_INTERACT_RADIUS = 3.8
@@ -90,6 +100,91 @@ export const SUIT_CLOSE_WINDOWS = Object.freeze({
 export const SUIT_CLOSE_DURATION = 1.72
 export const SUIT_CLOSE_LATCHES = Object.freeze([0.06, 0.24, 0.42, 0.62, 0.80, 1.02, 1.24, 1.50])
 
+// Dedicated Airborne Suit Deployment (`*` key) — 9-stage coordinated assembly:
+//   prep (0..0.45s): lift & rotate into horizontal flight pose
+//   back (asm 0.02..0.72): main dorsal back structure from behind (+Z)
+//   shoulders (asm 0.48..1.16): pauldrons from outer lateral flanks (±X)
+//   chest (asm 0.78..1.48): pectoral plates sweep front-lateral; core straight -Z (x=0)
+//   arms (asm 1.10..1.76): gauntlets wrap laterally along extended forearms (±X)
+//   waist (asm 1.38..1.98): abdominal/flank segments wrap front-lateral (±X)
+//   legs (asm 1.62..2.38): ipsilateral thigh/knee/shin/calf plates, zero midline crossing
+//   helmet (asm 2.28..2.88): faceplate & eyes close LAST via temple hinge (x=0)
+//   locking (asm 2.88..3.15): final lock flash + energy ramp
+//   takeoff (3.60..4.40s): thrust ignition & seamless handoff to FLYING
+export const DEPLOY_POSE_DURATION = 0.65
+export const DEPLOY_ASSEMBLE_START = 0.45
+export const DEPLOY_ASSEMBLE_DURATION = 3.15
+export const DEPLOY_TAKEOFF_DURATION = 0.80
+export const DEPLOY_TOTAL_DURATION = DEPLOY_ASSEMBLE_START + DEPLOY_ASSEMBLE_DURATION + DEPLOY_TAKEOFF_DURATION
+export const DEPLOY_LATCHES = Object.freeze([0.48, 0.96, 1.44, 1.88, 2.24, 2.66, 3.04, 3.34, 3.52])
+
+export const DEPLOY_STAGES = Object.freeze([
+  'prep', 'back', 'shoulders', 'chest', 'arms', 'waist', 'legs', 'helmet', 'locking', 'takeoff',
+])
+
+export const DEPLOY_STAGE_TIMING = Object.freeze({
+  prep:      Object.freeze([0.00, 0.45]),
+  back:      Object.freeze([0.02, 0.72]),
+  shoulders: Object.freeze([0.42, 1.12]),
+  chest:     Object.freeze([0.74, 1.44]),
+  arms:      Object.freeze([1.06, 1.72]),
+  waist:     Object.freeze([1.34, 1.94]),
+  legs:      Object.freeze([1.58, 2.30]),
+  helmet:    Object.freeze([2.06, 2.74]),
+  locking:   Object.freeze([2.74, 3.15]),
+  takeoff:   Object.freeze([DEPLOY_ASSEMBLE_START + DEPLOY_ASSEMBLE_DURATION, DEPLOY_TOTAL_DURATION]),
+})
+
+// Authoritative mapping of real AEGIS stage() IDs (verified in src/hero.js).
+export const DEPLOY_COMPONENT_MAP = Object.freeze({
+  rear:      Object.freeze({ joint: 'spine', stage: 'back',      center: true,  approach: 'rear' }),
+  shoulder:  Object.freeze({ joint: 'guard', stage: 'shoulders', center: false, approach: 'lateral' }),
+  chest:     Object.freeze({ joint: 'spine', stage: 'chest',     center: false, approach: 'front-lateral' }),
+  core:      Object.freeze({ joint: 'spine', stage: 'chest',     center: true,  approach: 'front' }),
+  wrist:     Object.freeze({ joint: 'elbow', stage: 'arms',      center: false, approach: 'lateral-front' }),
+  wristBack: Object.freeze({ joint: 'elbow', stage: 'arms',      center: false, approach: 'lateral-rear' }),
+  waist0:    Object.freeze({ joint: 'spine', stage: 'waist',     center: false, approach: 'front-lateral' }),
+  waist1:    Object.freeze({ joint: 'spine', stage: 'waist',     center: false, approach: 'front-lateral' }),
+  waist2:    Object.freeze({ joint: 'spine', stage: 'waist',     center: false, approach: 'front-lateral' }),
+  thigh:     Object.freeze({ joint: 'thigh', stage: 'legs',      center: false, approach: 'front-lateral' }),
+  thighBack: Object.freeze({ joint: 'thigh', stage: 'legs',      center: false, approach: 'rear-lateral' }),
+  cap:       Object.freeze({ joint: 'knee',  stage: 'legs',      center: false, approach: 'front-lateral' }),
+  shin:      Object.freeze({ joint: 'knee',  stage: 'legs',      center: false, approach: 'front-lateral' }),
+  calf:      Object.freeze({ joint: 'knee',  stage: 'legs',      center: false, approach: 'rear-lateral' }),
+  mask:      Object.freeze({ joint: 'head',  stage: 'helmet',    center: true,  approach: 'above-front' }),
+  eyes:      Object.freeze({ joint: 'head',  stage: 'helmet',    center: true,  approach: 'above-front' }),
+})
+
+// Each track: [start, arrive, lock, dx, dy, dz, rx, ry, rz, bowX, bowY, bowZ]
+// Expressed in the owning joint's local frame (facing -Z, +Y headward, +X right).
+// Paired pieces multiply dx/bowX/ry/rz by actual panel `side` (-1 left, +1 right).
+// Center pieces (`side === 0`: core, mask, eyes, center rear) stay strictly at x = 0.
+export const DEPLOY_TRACKS = Object.freeze({
+  // Stage 2: Main back structure & dorsal rig from behind (+Z)
+  rear:      [0.02, 0.56, 0.72,  0.42,  0.18,  2.65, -0.34,  0.18, -0.10,  0.22,  0.28,  0.42],
+  // Stage 3: Shoulder pauldrons from outer high lateral flanks (±X, +Y)
+  shoulder:  [0.42, 0.94, 1.12,  2.05,  0.58,  0.95,  0.30,  0.32, -0.68,  0.52,  0.42,  0.20],
+  // Stage 4: Chest pectoral plates wrap front-lateral; Arc core straight from front (-Z)
+  chest:     [0.74, 1.22, 1.42,  1.45,  0.12, -1.65,  0.18, -0.44, -0.22,  0.58,  0.12, -0.38],
+  core:      [0.92, 1.28, 1.44,  0.00,  0.06, -2.15,  0.08,  0.00,  0.00,  0.00,  0.18, -0.30],
+  // Stage 5: Forearm gauntlets & bracers slide laterally along outer arms (±X)
+  wrist:     [1.06, 1.50, 1.68,  1.85, -0.12, -0.78, -0.22, -0.42,  0.26,  0.48,  0.06, -0.28],
+  wristBack: [1.10, 1.54, 1.72,  1.90, -0.10,  0.86,  0.22,  0.42,  0.22,  0.48,  0.06,  0.28],
+  // Stage 6: Abdominal & waist flanks wrap around from front-lateral
+  waist0:    [1.34, 1.70, 1.86,  1.18, -0.18, -1.25,  0.20, -0.36, -0.16,  0.44, -0.05, -0.26],
+  waist1:    [1.38, 1.74, 1.90,  1.24, -0.10, -1.32,  0.18, -0.38, -0.14,  0.46,  0.00, -0.28],
+  waist2:    [1.42, 1.78, 1.94,  1.30, -0.04, -1.38,  0.16, -0.40, -0.12,  0.48,  0.04, -0.30],
+  // Stage 7: Ipsilateral legs (front plates stay -Z, rear plates stay +Z, zero midline crossing)
+  thigh:     [1.58, 1.96, 2.12,  1.35, -0.25, -1.35,  0.14, -0.32, -0.20,  0.50,  0.00, -0.34],
+  thighBack: [1.62, 2.00, 2.16,  1.35, -0.20,  1.45,  0.20,  0.34, -0.18,  0.50,  0.00,  0.34],
+  cap:       [1.70, 2.06, 2.22,  0.98, -0.35, -1.52, -0.42,  0.12,  0.16,  0.38, -0.06, -0.32],
+  shin:      [1.74, 2.10, 2.26,  1.10, -0.58, -1.58, -0.34, -0.26,  0.26,  0.44, -0.08, -0.34],
+  calf:      [1.78, 2.14, 2.30,  1.05, -0.62,  1.62,  0.32,  0.26, -0.28,  0.44, -0.08,  0.34],
+  // Stage 8: Helmet faceplate visor & eyes strictly centered (x=0), closing LAST via temple hinge
+  mask:      [2.06, 2.52, 2.74,  0.00,  0.95, -1.48, -0.18,  0.00,  0.00,  0.00,  0.34, -0.28],
+  eyes:      [2.06, 2.52, 2.74,  0.00,  0.95, -1.48, -0.18,  0.00,  0.00,  0.00,  0.34, -0.28],
+})
+
 const clamp01 = x => (x < 0 ? 0 : x > 1 ? 1 : x)
 const smooth01 = (x, a, b) => {
   const u = clamp01((x - a) / (b - a))
@@ -133,6 +228,57 @@ export function suitCloseTrackK(id, t) {
   return hold * (1 - u) + beat
 }
 
+// Pure incoming trajectory for Airborne Suit Deployment.
+// Applies smooth ease-out swoop PLUS an outward radial bow (sin(u*PI)) so panels
+// sweep cleanly around the pilot's body envelope instead of cutting straight through.
+export function suitDeployTrack(id, t) {
+  const tr = DEPLOY_TRACKS[id]
+  const stage = DEPLOY_COMPONENT_MAP[id]?.stage ?? 'back'
+  if (!tr) return { visible: t >= 1.5, k: 0, dx: 0, dy: 0, dz: 0, rx: 0, ry: 0, rz: 0, arc: 0, stage, locked: t >= 1.5 }
+  const [start, arrive, lock, fx, fy, fz, frx, fry, frz, bowX = 0, bowY = 0, bowZ = 0] = tr
+  if (t < start) return { visible: false, k: 1, dx: fx, dy: fy, dz: fz, rx: frx, ry: fry, rz: frz, arc: 0, stage, locked: false }
+  if (t >= lock + 0.08) return { visible: true, k: 0, dx: 0, dy: 0, dz: 0, rx: 0, ry: 0, rz: 0, arc: 0, stage, locked: true }
+
+  // Continuous overlapping translation/rotation swoop with zero mid-travel pause:
+  // panel glides straight into its hinge socket while hinge k begins closing smoothly
+  // during the final 35% of the approach so movement never freezes between arrive and lock.
+  const uAll = clamp01((t - start) / Math.max(0.001, lock - start))
+  const uFly = clamp01((t - start) / Math.max(0.001, arrive - start))
+  const eFly = smooth01(uFly, 0, 1)
+  const rem = 1 - eFly
+  const sBow = Math.sin(uFly * Math.PI)
+  const uClose = smooth01(uAll, 0.42, 1.0)
+  const beat = t > lock ? 0.018 * Math.sin(clamp01((t - lock) / 0.08) * Math.PI) : 0
+  return {
+    visible: true,
+    k: (1 - uClose) + beat,
+    dx: fx * rem + bowX * sBow,
+    dy: fy * rem + bowY * sBow,
+    dz: fz * rem + bowZ * sBow,
+    rx: frx * rem,
+    ry: fry * rem,
+    rz: frz * rem,
+    arc: sBow * Math.hypot(bowX, bowY, bowZ),
+    stage,
+    locked: t >= lock,
+  }
+}
+
+export function getDeployStage(transitionTime) {
+  if (transitionTime < 0) return 'none'
+  if (transitionTime < DEPLOY_ASSEMBLE_START) return 'prep'
+  const asmT = transitionTime - DEPLOY_ASSEMBLE_START
+  if (asmT >= DEPLOY_ASSEMBLE_DURATION) return 'takeoff'
+  if (asmT >= DEPLOY_STAGE_TIMING.locking[0]) return 'locking'
+  if (asmT >= DEPLOY_STAGE_TIMING.helmet[0]) return 'helmet'
+  if (asmT >= DEPLOY_STAGE_TIMING.legs[0]) return 'legs'
+  if (asmT >= DEPLOY_STAGE_TIMING.waist[0]) return 'waist'
+  if (asmT >= DEPLOY_STAGE_TIMING.arms[0]) return 'arms'
+  if (asmT >= DEPLOY_STAGE_TIMING.chest[0]) return 'chest'
+  if (asmT >= DEPLOY_STAGE_TIMING.shoulders[0]) return 'shoulders'
+  return 'back'
+}
+
 export function distXZ(a, b) {
   return Math.hypot((a.x || 0) - (b.x || 0), (a.z || 0) - (b.z || 0))
 }
@@ -145,6 +291,59 @@ export function suitExitSpot(anchor, dist = PILOT_EXIT_DISTANCE) {
     y: anchor.y,
     z: anchor.z - Math.cos(yaw) * dist,
     yaw,
+  }
+}
+
+// Strict ground check for grounded `*` compressed suit summoning.
+// Returns true ONLY when the unsuited pilot is genuinely standing still/walking on solid ground.
+export function isGenuinelyGrounded({
+  state,
+  grounded = false,
+  vy = 0,
+  heightAbove = 0,
+  motionState = 'GROUNDED',
+  inVehicle = false,
+  onVehicle = false,
+  climbing = false,
+  physicsActive = false,
+  sitting = false,
+  talking = false,
+} = {}) {
+  if (state !== SUIT_STATES.UNSUITED) return false
+  if (!grounded || inVehicle || onVehicle || climbing || physicsActive || sitting || talking) return false
+  if (motionState !== 'GROUNDED') return false
+  if (Math.abs(vy) > 0.85) return false
+  if (heightAbove > 0.48) return false
+  return true
+}
+
+// Pure flight-path evaluation for the incoming compressed Mark VII suit pod.
+// Smooth curved arc descending with visible banking/pitching & braking thrust flare.
+export function sampleCompressedArrival(t, start, target) {
+  const u = clamp01(t / Math.max(0.001, GROUNDED_SUMMON_FLY_DURATION))
+  // Smooth ease-in-out approach that remains visibly readable throughout flight.
+  const e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2
+  const arcY = Math.sin(u * Math.PI) * 3.2
+  const x = start.x + (target.x - start.x) * e
+  const z = start.z + (target.z - start.z) * e
+  const y = start.y + (target.y + 0.55 - start.y) * Math.pow(u, 0.82) + arcY * (1 - u)
+  const pitch = (1 - smooth01(u, 0.58, 1.0)) * 0.62
+  const roll = Math.sin(u * Math.PI) * 0.14
+  const thrust = u < 0.72 ? 0.92 : Math.max(0, 1 - (u - 0.72) / 0.28) * 1.15
+  const unfold = t <= GROUNDED_SUMMON_FLY_DURATION
+    ? 0
+    : smooth01(t - GROUNDED_SUMMON_FLY_DURATION, 0, GROUNDED_SUMMON_UNFOLD_DURATION)
+  const landed = t >= GROUNDED_SUMMON_FLY_DURATION
+  return {
+    x,
+    y: landed ? target.y + 0.55 : y,
+    z,
+    pitch: landed ? 0 : pitch,
+    roll: landed ? 0 : roll,
+    thrust: landed ? Math.max(0, 1 - unfold * 2.2) : thrust,
+    unfold,
+    landed,
+    u,
   }
 }
 
@@ -260,6 +459,96 @@ export function createSuitState() {
     return id
   }
 
+  function parkAt(pilotPos, pilotYaw = anchor.yaw, suitIndex = anchor.suitIndex) {
+    if (state !== SUIT_STATES.GROUNDED) return false
+    anchor.exists = true
+    anchor.occupied = false
+    anchor.x = pilotPos.x
+    anchor.y = pilotPos.y
+    anchor.z = pilotPos.z
+    anchor.yaw = pilotYaw
+    anchor.suitIndex = suitIndex
+    anchor.openTime = 1.0
+    helmetView = false
+    transitionTime = 0
+    state = SUIT_STATES.UNSUITED
+    return true
+  }
+
+  function canDeploy() {
+    return state === SUIT_STATES.UNSUITED && !vehicleId
+  }
+
+  function beginDeploy(pilotPos, pilotYaw, suitIndex = anchor.suitIndex) {
+    if (!canDeploy()) return false
+    anchor.exists = true
+    anchor.occupied = false
+    anchor.x = pilotPos.x
+    anchor.y = pilotPos.y
+    anchor.z = pilotPos.z
+    anchor.yaw = pilotYaw
+    anchor.suitIndex = suitIndex
+    anchor.openTime = 0
+    enterStart.x = pilotPos.x
+    enterStart.y = pilotPos.y
+    enterStart.z = pilotPos.z
+    enterStart.yaw = pilotYaw
+    helmetView = false
+    transitionTime = 0
+    state = SUIT_STATES.AIRBORNE_DEPLOYMENT
+    return true
+  }
+
+  function beginGroundedSummon(pilotPos, pilotYaw, landPos, suitIndex = anchor.suitIndex) {
+    if (!canDeploy()) return false
+    anchor.exists = true
+    anchor.occupied = false
+    anchor.x = landPos.x
+    anchor.y = landPos.y
+    anchor.z = landPos.z
+    anchor.yaw = pilotYaw
+    anchor.suitIndex = suitIndex
+    anchor.openTime = 0
+    enterStart.x = pilotPos.x
+    enterStart.y = pilotPos.y
+    enterStart.z = pilotPos.z
+    enterStart.yaw = pilotYaw
+    helmetView = false
+    transitionTime = 0
+    state = SUIT_STATES.GROUNDED_SUMMON
+    return true
+  }
+
+  function advanceGroundedSummon(dt) {
+    if (state !== SUIT_STATES.GROUNDED_SUMMON) return false
+    transitionTime = Math.min(GROUNDED_SUMMON_TOTAL_DURATION, transitionTime + Math.max(0, dt))
+    if (transitionTime >= GROUNDED_SUMMON_FLY_DURATION) {
+      const unfoldU = smooth01(transitionTime - GROUNDED_SUMMON_FLY_DURATION, 0, GROUNDED_SUMMON_UNFOLD_DURATION)
+      anchor.openTime = unfoldU * (SUIT_OUT_OPEN_HOLD + 0.4)
+    }
+    if (transitionTime >= GROUNDED_SUMMON_TOTAL_DURATION) {
+      // Automatically hand off to the existing open-suit ENTERING/SuitUp sequence!
+      anchor.openTime = SUIT_OUT_OPEN_HOLD + 0.4
+      transitionTime = 0
+      state = SUIT_STATES.ENTERING
+      return true
+    }
+    return false
+  }
+
+  function advanceDeploy(dt) {
+    if (state !== SUIT_STATES.AIRBORNE_DEPLOYMENT) return false
+    transitionTime = Math.min(DEPLOY_TOTAL_DURATION, transitionTime + Math.max(0, dt))
+    if (transitionTime >= DEPLOY_TOTAL_DURATION) {
+      anchor.occupied = true
+      anchor.openTime = 0
+      transitionTime = 0
+      state = SUIT_STATES.FLYING
+      return true
+    }
+    return false
+  }
+
   function toggleHelmet() {
     if (state !== SUIT_STATES.FLYING && state !== SUIT_STATES.GROUNDED) {
       helmetView = false
@@ -279,6 +568,11 @@ export function createSuitState() {
       anchor.occupied = true
       anchor.openTime = 0
       state = SUIT_STATES.GROUNDED
+      transitionTime = 0
+    } else if (state === SUIT_STATES.AIRBORNE_DEPLOYMENT || state === SUIT_STATES.GROUNDED_SUMMON) {
+      anchor.occupied = false
+      anchor.openTime = SUIT_OUT_OPEN_HOLD + 0.4
+      state = SUIT_STATES.UNSUITED
       transitionTime = 0
     } else if (state === SUIT_STATES.DRIVING && !vehicleId) {
       state = SUIT_STATES.UNSUITED
@@ -300,8 +594,26 @@ export function createSuitState() {
     get helmetView() { return helmetView },
     get vehicleId() { return vehicleId },
     get anchor() { return anchor },
+    get deployPoseProgress() {
+      if (state !== SUIT_STATES.AIRBORNE_DEPLOYMENT) return 0
+      return smooth01(transitionTime, 0, DEPLOY_POSE_DURATION)
+    },
+    get deployAssembleTime() {
+      if (state !== SUIT_STATES.AIRBORNE_DEPLOYMENT) return -1
+      return transitionTime - DEPLOY_ASSEMBLE_START
+    },
+    get deployTakeoffProgress() {
+      if (state !== SUIT_STATES.AIRBORNE_DEPLOYMENT) return 0
+      const start = DEPLOY_ASSEMBLE_START + DEPLOY_ASSEMBLE_DURATION
+      return smooth01(transitionTime, start, DEPLOY_TOTAL_DURATION)
+    },
+    get deployStage() {
+      return state === SUIT_STATES.AIRBORNE_DEPLOYMENT ? getDeployStage(transitionTime) : 'none'
+    },
     get inSuit() { return state === SUIT_STATES.FLYING || state === SUIT_STATES.GROUNDED },
-    get isTransitioning() { return state === SUIT_STATES.EXITING || state === SUIT_STATES.ENTERING },
+    get isTransitioning() {
+      return state === SUIT_STATES.EXITING || state === SUIT_STATES.ENTERING || state === SUIT_STATES.AIRBORNE_DEPLOYMENT || state === SUIT_STATES.GROUNDED_SUMMON
+    },
     reset,
     syncFlight,
     canExit,
@@ -310,8 +622,14 @@ export function createSuitState() {
     canEnter,
     beginEnter,
     advanceEnter,
+    canDeploy,
+    beginDeploy,
+    advanceDeploy,
+    beginGroundedSummon,
+    advanceGroundedSummon,
     enterVehicle,
     exitVehicle,
+    parkAt,
     toggleHelmet,
     recover,
   }

@@ -39,36 +39,96 @@ const canvas=by('game')
 import {suits,finishes} from './suits.js'
 import {pilotActions} from './pilot-actions.js'
 import {createNovaCoast,NOVA_SPAWN} from './novaCoast.js'
-import {isOnNovaBridge} from './novaCoastLayout.js'
+import {isOnNovaBridge,buildNovaLayout} from './novaCoastLayout.js'
 import {createPilotRig} from './pilotRig.js'
 import {createNovaVehicles} from './novaVehicles.js'
 import {createHelmetHud} from './helmetHud.js'
-import {createSuitState,SUIT_STATES,SUIT_OUT_LATCHES,SUIT_CLOSE_DURATION,SUIT_CLOSE_LATCHES,ENTER_WALK_DURATION,suitExitSpot} from './suitState.js'
+import {classifyHelmetTarget,raySphereDistance} from './helmetTargeting.js'
+import {createSuitState,SUIT_STATES,SUIT_OUT_LATCHES,SUIT_CLOSE_DURATION,SUIT_CLOSE_LATCHES,ENTER_WALK_DURATION,DEPLOY_LATCHES,suitExitSpot,isGenuinelyGrounded,sampleCompressedArrival,GROUNDED_SUMMON_FLY_DURATION,GROUNDED_SUMMON_LAND_DIST} from './suitState.js'
 import {classifySurface} from './physicsSurfaces.js'
 import {createCharacterPhysics,CHAR_STATES} from './characterPhysics.js'
 import {createNovaPropsSync} from './novaProps.js'
+import {moveCapsuleSwept,resolveCapsuleAt,resolveVehicleFootprint,PILOT_RADIUS,PILOT_HEIGHT} from './pilotCollision.js'
+import {detectVehicleClimb,buildClimbDownPlan,sampleClimbPose,getVehicleDeckMetrics,worldToVehicleLocal,surfaceHeightAtLocal} from './vehicleTraversal.js'
+import {createCompressedSuitPod} from './compressedSuitPod.js'
+import {assignEnterableBuildings,assignAegisEnterableBuildings} from './novaInteriors.js'
+import {createNovaInteriorsWorld} from './novaInteriorsWorld.js'
+import {createNovaNpcs} from './novaNpcs.js'
+import {gatherUnsuitedInteractions,pickBestInteraction} from './interactionSystem.js'
+import {buildAegisEntrances} from './buildingEntrances.js'
+import {createAegisBuildingPortals} from './aegisBuildingPortals.js'
 async function launch(){
  const model=readOptions()
  const [view]=await Promise.all([makeView(canvas,model.video),prepare19()])
  const {scene,camera}=view
- const city=createCity(scene),blocks=createBuildings(scene,city.lots),hero=createHero(scene)
+ const city=createCity(scene)
+ const aegisInt=assignAegisEnterableBuildings(city.lots)
+ const blocks=createBuildings(scene,city.lots,aegisInt.skippedLotIds),hero=createHero(scene)
  view.weather.city(city,blocks)
  const port=harbor(scene)
  const works30=works(scene)
  const land=terrain(scene,city)
- const novaCoast=createNovaCoast(scene)
+ const {enterable:enterableSpecs,replacedIndices:enterableIndices}=assignEnterableBuildings(buildNovaLayout())
+ const novaCoast=createNovaCoast(scene,{skipBuildingIndices:enterableIndices})
+ const novaInteriors=createNovaInteriorsWorld(scene,aegisInt.enterable.concat(enterableSpecs))
+ const aegisPortals=createAegisBuildingPortals(scene,buildAegisEntrances(city.lots,aegisInt.skippedLotIds))
+ const compressedPod=createCompressedSuitPod(scene)
  const groundAt=(x,z)=>novaCoast.isLand(x,z)?novaCoast.ground(x,z):land.ground(x,z)
+ const novaNpcs=createNovaNpcs(scene,{groundAt})
  const supportY=(x,z,refY)=>{
-   const hit=trace(new V(x,refY+1.5,z),down,5.5,.1,true,true)
+   // Inside enterable multi-floor buildings, use exact floor & continuous stair-ramp height.
+   const dynFloor=aegisPortals.sampleFloor(x,z,refY)
+   if(dynFloor)return dynFloor.y
+   const intFloor=novaInteriors.sampleFloor(x,z,refY)
+   if(intFloor)return intFloor.y
+   // Zero ray radius guarantees terrain/surface hits return the exact rendered surface Y
+   // (a non-zero radius elevated grounded support by +radius on every terrain sample).
+   const hit=trace(new V(x,refY+1.5,z),down,5.5,0,true,true)
    if(hit&&hit.normal.y>.65)return hit.point.y
    return groundAt(x,z)
  }
  const suitSM=createSuitState()
  const pilotRig=createPilotRig(scene)
- const helmetHud=createHelmetHud()
- const pilotPos=new V(),pilotVel=new V()
- let pilotYaw=0,pilotGrounded=true,pilotRunning=false,activeVehicle=null,outLatchIdx=0,enterLatchIdx=0
- let suitCamBlend=0,lastPilotSurfaceId='concrete',prevPilotYaw=0,pilotTurnRate=0,exitPrevU=0,enterPrevU=0,wadeSplashCD=0
+ const helmetHud=createHelmetHud({onToggleCam:()=>toggleHelmetView()})
+ const pilotPos=new V(),pilotVel=new V(),deployVel=new V()
+ const summonStart=new V(),summonTarget=new V()
+ let pilotYaw=0,pilotGrounded=true,pilotRunning=false,pilotCrouching=false,pilotMotionState='GROUNDED',pilotLandTimer=0,activeVehicle=null,outLatchIdx=0,enterLatchIdx=0,deployLatchIdx=0,summonDustDone=false
+ let suitCamBlend=0,lastPilotSurfaceId='concrete',prevPilotYaw=0,pilotTurnRate=0,exitPrevU=0,enterPrevU=0,wadeSplashCD=0,deployCamBlend=0
+ let helmetCamBlend=0,landingAlertTimer=0,hlmScanTimer=0,hlmTarget=null,hlmFwdClear=Infinity
+ let vehicleClimbPlan=null,vehicleClimbTime=0,vehicleOnTop=null,vehicleDoorAnim=null
+ let activeSeat=null,activeNpc=null,doorReachTimer=0,currentInteract=null
+ const exitEndSpot={x:0,y:0,z:0,yaw:0}
+ const _hlmDir=new V(),_hlmEye=new V(),_hlmTmp={x:0,y:0,z:0},_hlmVel={x:0,z:0}
+ const npcDialogEl=by('npcDialog'),npcDlgName=by('npcDlgName'),npcDlgRole=by('npcDlgRole'),npcDlgLine=by('npcDlgLine'),npcDlgClose=by('npcDlgClose')
+ function closeNpcDialog(){
+   if(!activeNpc)return
+   novaNpcs.endTalk(activeNpc)
+   activeNpc=null
+   if(npcDialogEl)npcDialogEl.hidden=true
+ }
+ function openNpcDialog(npc){
+   if(!npc)return
+   activeNpc=npc
+   novaNpcs.startTalk(npc,pilotPos)
+   if(npcDlgName)npcDlgName.textContent=npc.name
+   if(npcDlgRole)npcDlgRole.textContent=npc.role
+   if(npcDlgLine)npcDlgLine.textContent=npc.line
+   if(npcDialogEl)npcDialogEl.hidden=false
+   sound.click()
+ }
+ if(npcDlgClose)npcDlgClose.onclick=()=>closeNpcDialog()
+ function toggleHelmetView(){
+   if(!suitSM.inSuit)return
+   const on=suitSM.toggleHelmet()
+   if(!on){hlmScanTimer=0;hlmTarget=null;hlmFwdClear=Infinity}
+   sound.click()
+   notify(on?'Helmet view':'Chase view',1.1)
+ }
+ // Subtle, non-graphic edge vignette for hard ground impacts during ragdoll falls.
+ const impactVignette=document.createElement('div')
+ impactVignette.setAttribute('aria-hidden','true')
+ impactVignette.style.cssText='position:fixed;inset:0;pointer-events:none;z-index:2;opacity:0;transition:opacity 90ms linear;background:radial-gradient(ellipse at center,rgba(0,0,0,0) 56%,rgba(175,28,22,0.42) 100%)'
+ document.body.appendChild(impactVignette)
  const samplePilotSurface=(x,z,refY=0)=>{
    const y=supportY(x,z,refY)
    const e=0.28
@@ -85,27 +145,87 @@ async function launch(){
    const surface=classifySurface({x,y,z,normalY:ny,waterLevel:-1.15,inNovaCoast,onBridge,onPier,onDeck})
    return {y,nx,ny,nz,waterLevel:-1.15,surface}
  }
- const _wallTmp=new V()
- const collidePilotWall=(x,y,z,r)=>{
-   _wallTmp.set(x,y,z)
-   if(novaCoast.separate(_wallTmp,r)){
-     const dx=_wallTmp.x-x,dz=_wallTmp.z-z,dl=Math.hypot(dx,dz)
-     if(dl>1e-5)return {x:_wallTmp.x,y,z:_wallTmp.z,nx:dx/dl,ny:0,nz:dz/dl}
-   }
-   const moveDir=new V(pilotVel.x,0,pilotVel.z)
-   if(moveDir.lengthSq()>0.01){
-     moveDir.normalize()
-     const w=blocks.ray(new V(x,y+0.5,z),moveDir,r+0.12,0.12)
-     if(w&&w.normal.y<0.6){
-       const push=r+0.12-w.distance
-       return {x:x+w.normal.x*push,y,z:z+w.normal.z*push,nx:w.normal.x,ny:0,nz:w.normal.z}
+ const _rayOrigin=new V(),_rayDir=new V()
+ const rayPilotWall=(x,y,z,dx,dz,maxDist,height=PILOT_HEIGHT)=>{
+   _rayDir.set(dx,0,dz)
+   let best=null
+   const h1=0.35,h2=Math.min(0.95,height*0.52),h3=Math.min(1.55,height*0.84)
+   for(const hOff of [h1,h2,h3]){
+     _rayOrigin.set(x,y+hOff,z)
+     const w=blocks.ray(_rayOrigin,_rayDir,maxDist,0.10)
+     if(w&&w.normal.y<0.6&&(!best||w.distance<best.distance)){
+       best={distance:w.distance,nx:w.normal.x,nz:w.normal.z,normalY:w.normal.y}
      }
+     const c=city.ray?.(_rayOrigin,_rayDir,best?best.distance:maxDist,0.10,true)
+     if(c&&c.normal.y<0.6&&(!best||c.distance<best.distance)){
+       best={distance:c.distance,nx:c.normal.x,nz:c.normal.z,normalY:c.normal.y}
+     }
+     const wk=works30.ray(_rayOrigin,_rayDir,best?best.distance:maxDist,0.10)
+     if(wk&&wk.normal.y<0.6&&(!best||wk.distance<best.distance)){
+       best={distance:wk.distance,nx:wk.normal.x,nz:wk.normal.z,normalY:wk.normal.y}
+     }
+     const pt=port.ray(_rayOrigin,_rayDir,best?best.distance:maxDist,0.10)
+     if(pt&&pt.normal.y<0.6&&(!best||pt.distance<best.distance)){
+       best={distance:pt.distance,nx:pt.normal.x,nz:pt.normal.z,normalY:pt.normal.y}
+     }
+     const pr=pier?.ray?.(_rayOrigin,_rayDir,best?best.distance:maxDist,0.10)
+     if(pr&&pr.normal.y<0.6&&(!best||pr.distance<best.distance)){
+       best={distance:pr.distance,nx:pr.normal.x,nz:pr.normal.z,normalY:pr.normal.y}
+     }
+   }
+   return best
+ }
+ const _wallTmp={x:0,y:0,z:0}
+ const _wallVel={x:0,z:0}
+ const pilotWorldAABBs=(x,z)=>{
+   if(aegisPortals.isInside)return aegisPortals.collidersAt(x,z,46)
+   const intBoxes=novaInteriors.collidersAt(x,z,46)
+   if(!intBoxes.length)return novaCoast.colliders
+   return novaCoast.colliders.concat(intBoxes)
+ }
+ const collidePilotWall=(x,y,z,r)=>{
+   _wallTmp.x=x;_wallTmp.y=y;_wallTmp.z=z
+   _wallVel.x=pilotVel.x;_wallVel.z=pilotVel.z
+   const hit=resolveCapsuleAt(_wallTmp,_wallVel,{
+     radius:r,
+     height:PILOT_HEIGHT,
+     aabbs:pilotWorldAABBs(x,z),
+     vehicles:novaVehicles.vehicles,
+     rayWall:rayPilotWall,
+     iters:4
+   })
+   if(hit){
+     return {x:_wallTmp.x,y,z:_wallTmp.z,nx:hit.nx,ny:0,nz:hit.nz}
    }
    return null
  }
  const charPhys=createCharacterPhysics()
  let novaProps=null
- const novaVehicles=createNovaVehicles(scene,{groundAt,collide:(p,r)=>novaCoast.separate(p,r),getSuitAnchor:()=>suitSM.anchor})
+ const novaVehicles=createNovaVehicles(scene,{
+   groundAt,
+   collide:(p,v,all)=>{
+     let hit=resolveVehicleFootprint(p,v.yaw,v.halfW,v.halfL,{
+       aabbs:pilotWorldAABBs(p.x,p.z),
+       vehicles:all,
+       ignoreId:v.id,
+       height:1.85,
+       iters:4,
+     })
+     // Stop cleanly against AEGIS downtown buildings, bridges, harbor & traffic cars.
+     const fwdX=-Math.sin(v.yaw),fwdZ=-Math.cos(v.yaw)
+     const dirSign=v.speed<0?-1:1
+     const probe=rayPilotWall(p.x,p.y,p.z,fwdX*dirSign,fwdZ*dirSign,v.halfL+0.12,1.65)
+     if(probe&&probe.normalY<0.6){
+       const push=Math.max(0,(v.halfL+0.12)-probe.distance)
+       if(push>1e-4){
+         p.x+=probe.nx*push;p.z+=probe.nz*push
+         hit={nx:probe.nx,nz:probe.nz,pen:push}
+       }
+     }
+     return hit
+   },
+   getSuitAnchor:()=>suitSM.anchor
+ })
  scene.userData.ground=groundAt
  scene.userData.walks=city.walks
  // Build the ride meshes while road textures decode. Crossing the northern
@@ -282,6 +402,10 @@ async function launch(){
    if(ride&&(!hit||ride.distance<hit.distance))hit=ride
    const nc=novaCoast.ray(o,d,hit?.distance??max,r)
    if(nc&&(!hit||nc.distance<hit.distance))hit=nc
+   const ni=novaInteriors.ray(o,d,hit?.distance??max,r)
+   if(ni&&(!hit||ni.distance<hit.distance))hit=ni
+   const ap=aegisPortals.ray(o,d,hit?.distance??max,r)
+   if(ap&&(!hit||ap.distance<hit.distance))hit=ap
    const span=hit?.distance??max
    if(carrier&&o.y+r+span*Math.max(0,d.y)>=carrier.root.position.y-165)
      hit=carrier.ray(o,d,span,r)??hit
@@ -363,7 +487,9 @@ async function launch(){
    if(invasion.active)invasion.reset()
    encounterVisible=false;document.body.classList.remove('encounter33')
    stats.flush()
-   suitSM.reset();pilotRig.root.visible=false;activeVehicle=null;outLatchIdx=enterLatchIdx=0
+   suitSM.reset();pilotRig.root.visible=false;compressedPod.hide();aegisPortals.reset();closeNpcDialog();activeSeat=null;pilotCrouching=false;vehicleDoorAnim=null;activeVehicle=null;outLatchIdx=enterLatchIdx=deployLatchIdx=0;deployCamBlend=0
+   impactVignette.style.opacity='0'
+   hero.root.rotation.x=0
    document.body.classList.remove('helmet-view','unsuited','driving')
    hero.assembly.close();hero.root.visible=true
    projectiles.clear();actions.reset();gear.clear(true);clearMotion()
@@ -461,6 +587,7 @@ async function launch(){
    if(mode!=='play')return
    if(pier.riding)leaveRide()
    mode='pause';document.body.dataset.mode=mode;clearKeys();stats.flush()
+   impactVignette.style.opacity='0'
    helmetHud.update({active:false,suitState:suitSM.state,helmetView:false})
    if(document.pointerLockElement===canvas)document.exitPointerLock()
    by('meridian').disabled=carrier.falling||carrier.wrecked||actions.dead
@@ -475,6 +602,7 @@ async function launch(){
  function menu(){
    if(pier.riding)leaveRide()
    clearKeys();course.clear();actions.clear();reset(false)
+   impactVignette.style.opacity='0'
    helmetHud.update({active:false,suitState:suitSM.state,helmetView:false})
    mode='home';document.body.dataset.mode=mode
    manual.hide()
@@ -535,7 +663,7 @@ async function launch(){
  }
  function visitNovaCoast(){
    if(actions.busy||rupture)return notify('Finish your move first',1.2)
-   suitSM.reset();suitSM.syncFlight(false,true);pilotRig.root.visible=false;activeVehicle=null;suitCamBlend=0;hero.assembly.close();hero.root.visible=true
+   suitSM.reset();suitSM.syncFlight(false,true);pilotRig.root.visible=false;compressedPod.hide();aegisPortals.reset();closeNpcDialog();activeSeat=null;pilotCrouching=false;vehicleDoorAnim=null;activeVehicle=null;vehicleClimbPlan=null;vehicleClimbTime=0;vehicleOnTop=null;suitCamBlend=0;deployLatchIdx=0;deployCamBlend=0;helmetCamBlend=0;landingAlertTimer=0;hlmScanTimer=0;hlmTarget=null;hlmFwdClear=Infinity;impactVignette.style.opacity='0';hero.assembly.close();hero.root.visible=true;hero.root.rotation.x=0
    document.body.classList.remove('helmet-view','unsuited','driving')
    stats.flush();clearKeys();gear.clear();clearMotion()
    pos.set(NOVA_SPAWN.x,NOVA_SPAWN.y,NOVA_SPAWN.z);yaw=NOVA_SPAWN.yaw;pitch=-.06
@@ -557,7 +685,18 @@ async function launch(){
      else if(vel.length()>4.5)notify('Stop moving to exit suit',1.4)
      return
    }
-   clearKeys();vel.setScalar(0);gear.clear();outLatchIdx=0;exitPrevU=0;suitCamBlend=0
+   clearKeys();vel.setScalar(0);gear.clear();outLatchIdx=0;exitPrevU=0;suitCamBlend=0;helmetCamBlend=0;hlmScanTimer=0;hlmTarget=null;hlmFwdClear=Infinity;impactVignette.style.opacity='0'
+   const rawSpot=suitExitSpot(suitSM.anchor)
+   _hlmTmp.x=rawSpot.x;_hlmTmp.y=pos.y;_hlmTmp.z=rawSpot.z;_hlmVel.x=0;_hlmVel.z=0
+   resolveCapsuleAt(_hlmTmp,_hlmVel,{
+     radius:PILOT_RADIUS,height:PILOT_HEIGHT,
+     aabbs:novaCoast.colliders,vehicles:novaVehicles.vehicles,
+     rayWall:rayPilotWall,iters:4
+   })
+   exitEndSpot.x=_hlmTmp.x
+   exitEndSpot.z=_hlmTmp.z
+   exitEndSpot.y=supportY(_hlmTmp.x,_hlmTmp.z,pos.y)
+   exitEndSpot.yaw=yaw
    pilotPos.copy(pos);pilotYaw=yaw;prevPilotYaw=yaw;pilotVel.setScalar(0);pilotGrounded=true
    charPhys.reset(pos.x,pos.y,pos.z,yaw)
    pilotRig.setPalette(finishes[suit],kit.color)
@@ -567,7 +706,7 @@ async function launch(){
  }
  function beginSuitEnter(){
    if(!suitSM.beginEnter(pilotPos,pilotYaw))return
-   clearKeys();pilotVel.setScalar(0);enterLatchIdx=0;enterPrevU=0;suitCamBlend=0
+   clearKeys();pilotVel.setScalar(0);enterLatchIdx=0;enterPrevU=0;suitCamBlend=0;helmetCamBlend=0;hlmScanTimer=0;hlmTarget=null;hlmFwdClear=Infinity;vehicleClimbPlan=null;vehicleClimbTime=0;vehicleOnTop=null;impactVignette.style.opacity='0'
    charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
    const a=suitSM.anchor
    pilotRig.setPalette(finishes[a.suitIndex]??finishes[suit],kit.color)
@@ -577,24 +716,181 @@ async function launch(){
    sound.init()
    notify('Suiting up...',2.3)
  }
+ function beginAirborneDeploy(){
+   if(!suitSM.canDeploy())return
+   vehicleClimbPlan=null;vehicleClimbTime=0;vehicleOnTop=null
+   const deploySuit=suitSM.anchor.exists?suitSM.anchor.suitIndex:suit
+   const curFloor=supportY(pilotPos.x,pilotPos.z,pilotPos.y)
+   const alreadyAirborne=!pilotGrounded||(pilotPos.y-curFloor)>1.2||pilotVel.y<-0.5
+   const fwdX=-Math.sin(pilotYaw),fwdZ=-Math.cos(pilotYaw)
+   if(alreadyAirborne){
+     // Real free-fall: preserve exact position & velocity without stopping in mid-air.
+     deployVel.copy(pilotVel)
+   }else{
+     // Starting from ground: launch into a smooth continuous vertical arc
+     // with minimal forward drift so assembly finishes right near the launch point.
+     deployVel.set(pilotVel.x*0.35+fwdX*0.6,Math.max(pilotVel.y,15.5),pilotVel.z*0.35+fwdZ*0.6)
+     pilotGrounded=false
+   }
+   clearKeys();pilotVel.setScalar(0);pilotMotionState='GROUNDED';deployLatchIdx=0;deployCamBlend=0;suitCamBlend=0;impactVignette.style.opacity='0'
+   charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
+   if(!suitSM.beginDeploy(pilotPos,pilotYaw,deploySuit))return
+   pilotRig.setPalette(finishes[deploySuit]??finishes[suit],kit.color)
+   pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw
+   pilotRig.root.visible=true
+   hero.setSuit(deploySuit)
+   pos.copy(pilotPos);yaw=pilotYaw;vel.copy(deployVel)
+   sound.init()
+   notify('Incoming armor...',2.6)
+ }
+ function beginGroundedSummon(){
+   if(!suitSM.canDeploy())return
+   closeNpcDialog();activeSeat=null;pilotCrouching=false
+   const summonSuit=suitSM.anchor.exists?suitSM.anchor.suitIndex:suit
+   const fwdX=-Math.sin(pilotYaw),fwdZ=-Math.cos(pilotYaw)
+   const sideX=Math.cos(pilotYaw),sideZ=-Math.sin(pilotYaw)
+   // Place landing point cleanly right in front of the standing pilot.
+   const rawX=pilotPos.x+fwdX*GROUNDED_SUMMON_LAND_DIST
+   const rawZ=pilotPos.z+fwdZ*GROUNDED_SUMMON_LAND_DIST
+   _hlmTmp.x=rawX;_hlmTmp.y=pilotPos.y;_hlmTmp.z=rawZ;_hlmVel.x=0;_hlmVel.z=0
+   resolveCapsuleAt(_hlmTmp,_hlmVel,{
+     radius:PILOT_RADIUS,height:PILOT_HEIGHT,
+     aabbs:pilotWorldAABBs(rawX,rawZ),vehicles:novaVehicles.vehicles,
+     rayWall:rayPilotWall,iters:4
+   })
+   const landY=supportY(_hlmTmp.x,_hlmTmp.z,pilotPos.y)
+   summonTarget.set(_hlmTmp.x,landY,_hlmTmp.z)
+   // Spawn compressed suit pod visibly up and forward-right so the flight arc is unmistakably clear!
+   summonStart.set(pilotPos.x+fwdX*16+sideX*7,pilotPos.y+9.5,pilotPos.z+fwdZ*16+sideZ*7)
+   clearKeys();pilotVel.setScalar(0);enterLatchIdx=0;enterPrevU=0;summonDustDone=false;suitCamBlend=0;impactVignette.style.opacity='0'
+   charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
+   if(!suitSM.beginGroundedSummon(pilotPos,pilotYaw,{x:summonTarget.x,y:summonTarget.y,z:summonTarget.z},summonSuit))return
+   hero.setSuit(summonSuit)
+   compressedPod.setPalette(finishes[summonSuit]??finishes[suit],kit.color)
+   compressedPod.update({visible:true,x:summonStart.x,y:summonStart.y,z:summonStart.z,yaw:pilotYaw,pitch:0.62,roll:0,unfold:0,thrust:0.95})
+   pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+   pos.copy(summonTarget);yaw=pilotYaw;vel.setScalar(0)
+   sound.init()
+   notify('Incoming Mark VII pod...',2.0)
+ }
+ function findNearestExtDoor(p,maxDist=3.6){
+   let best=null,bestD=maxDist
+   for(const b of novaInteriors.buildings){
+     if(Math.hypot(p.x-b.x,p.z-b.z)>Math.max(b.hw,b.hd)+maxDist+2)continue
+     for(const d of b.doors){
+       if(!d.isExterior)continue
+       const dist=Math.hypot(d.worldPos.x-p.x,d.worldPos.z-p.z)
+       if(dist<=bestD&&Math.abs((d.worldPos.y??0)-p.y)<=2.2){bestD=dist;best=d}
+     }
+   }
+   return best
+ }
+ function claimAndEnterCityCar(c){
+   if(!c||vehicleDoorAnim)return false
+   const info=city.claimCar(c.id)
+   if(!info)return false
+   const kind=info.model==='atlas'?3:info.model==='sable'?0:info.taxi?2:1
+   const label=info.model==='atlas'?'City SUV':info.model==='sable'?'Sports Coupe':info.taxi?'Yellow Taxi':'City Sedan'
+   const v=novaVehicles.spawnDynamic({
+     cityCarId:info.cityCarId,
+     kind,
+     label,
+     x:info.x,
+     y:info.y,
+     z:info.z,
+     yaw:info.heading+Math.PI,
+     color:info.color,
+   })
+   if(!v)return false
+   if(suitSM.state===SUIT_STATES.GROUNDED)parkSuitAndEnterVehicle(v)
+   else enterVehicle(v)
+   return true
+ }
+ function enterAegisPortal(ent){
+   if(!ent||vehicleDoorAnim)return false
+   if(suitSM.state===SUIT_STATES.GROUNDED&&!flying&&landed&&!actions.busy&&!pier.riding){
+     suitSM.parkAt(pos,yaw,suit)
+     flying=false;landed=true
+   }
+   const res=aegisPortals.enter(ent)
+   if(!res)return false
+   closeNpcDialog();activeSeat=null;pilotCrouching=false;vehicleClimbPlan=null;vehicleOnTop=null
+   clearKeys();pilotVel.setScalar(0)
+   pilotPos.set(res.spawn.x,res.spawn.y,res.spawn.z)
+   pilotYaw=res.spawn.yaw;prevPilotYaw=pilotYaw;yaw=res.spawn.yaw;pitch=0
+   pilotGrounded=true;pilotMotionState='GROUNDED'
+   pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+   charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
+   sound.click()
+   notify('Inside '+ent.name+'  ·  E at Exit Door to leave',2.8)
+   return true
+ }
+ function exitAegisPortal(){
+   const res=aegisPortals.exit()
+   if(!res)return false
+   closeNpcDialog();activeSeat=null;pilotCrouching=false
+   clearKeys();pilotVel.setScalar(0)
+   pilotPos.set(res.x,res.y,res.z)
+   pilotYaw=res.yaw;prevPilotYaw=pilotYaw;yaw=res.yaw;pitch=0
+   pilotGrounded=true;pilotMotionState='GROUNDED'
+   pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+   charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
+   sound.click()
+   notify('Exited '+res.entrance.name,1.8)
+   return true
+ }
+ function parkSuitAndEnterVehicle(v){
+   if(!v||vehicleDoorAnim)return false
+   if(suitSM.state===SUIT_STATES.GROUNDED&&!flying&&landed&&!actions.busy&&!pier.riding){
+     if(!suitSM.parkAt(pos,yaw,suit))return false
+     pilotPos.copy(pos);pilotYaw=yaw;prevPilotYaw=yaw;pilotGrounded=true;pilotVel.setScalar(0)
+     pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+     charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
+     flying=false;landed=true
+   }
+   enterVehicle(v)
+   return true
+ }
  function enterVehicle(v){
-   if(!v||!suitSM.enterVehicle(v.id))return
-   activeVehicle=novaVehicles.occupy(v.id,true)
+   if(!v||vehicleDoorAnim||!suitSM.canDeploy())return
+   closeNpcDialog();activeSeat=null;pilotCrouching=false
+   vehicleClimbPlan=null;vehicleClimbTime=0;vehicleOnTop=null
    clearKeys();pilotVel.setScalar(0)
    charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
-   pilotRig.root.visible=true
+   novaVehicles.setDoorOpen(v.id,true)
+   const doorP=novaVehicles.doorSpot(v)
+   vehicleDoorAnim={
+     kind:'enter',v,t:0,dur:0.62,
+     startX:pilotPos.x,startY:pilotPos.y,startZ:pilotPos.z,startYaw:pilotYaw,
+     doorX:doorP.x,doorY:doorP.y,doorZ:doorP.z,
+     targetYaw:v.yaw,
+   }
    sound.click()
-   notify(v.label+'   /   E to exit',2.2)
+   notify('Entering '+v.label+'...',1.2)
  }
  function exitVehicle(){
    const id=suitSM.exitVehicle()
    if(!id||!activeVehicle)return
-   const spot=novaVehicles.exitSpot(activeVehicle)
+   const v=activeVehicle
+   const seat=new V()
+   novaVehicles.seatWorld(v,seat)
+   const spot=novaVehicles.exitSpot(v)
+   _hlmTmp.x=spot.x;_hlmTmp.y=spot.y;_hlmTmp.z=spot.z;_hlmVel.x=0;_hlmVel.z=0
+   resolveCapsuleAt(_hlmTmp,_hlmVel,{
+     radius:PILOT_RADIUS,height:PILOT_HEIGHT,
+     aabbs:pilotWorldAABBs(spot.x,spot.z),
+     rayWall:rayPilotWall,iters:4,
+   })
+   spot.x=_hlmTmp.x;spot.z=_hlmTmp.z;spot.y=supportY(spot.x,spot.z,spot.y)
    novaVehicles.occupy(id,false)
+   novaVehicles.setDoorOpen(id,true)
    activeVehicle=null
-   pilotPos.set(spot.x,spot.y,spot.z);pilotYaw=spot.yaw;prevPilotYaw=spot.yaw;pilotVel.setScalar(0);pilotGrounded=true
-   charPhys.reset(spot.x,spot.y,spot.z,spot.yaw)
    pilotRig.root.visible=true
+   vehicleDoorAnim={
+     kind:'exit',v,t:0,dur:0.52,
+     startX:seat.x,startY:seat.y,startZ:seat.z,startYaw:v.yaw,
+     endX:spot.x,endY:spot.y,endZ:spot.z,targetYaw:spot.yaw,
+   }
    sound.click()
  }
  const prompt=by('ride'),rideChoice=by('rideChoice')
@@ -721,21 +1017,142 @@ async function launch(){
      return
    }
    if(k==='Digit7'&&!e.altKey&&!e.ctrlKey&&!e.metaKey){visitMeridian();return}
-   if(k==='Digit8'&&!e.altKey&&!e.ctrlKey&&!e.metaKey){visitNovaCoast();return}
-   if(k==='KeyB'&&!e.altKey&&!e.ctrlKey&&!e.metaKey){
-     if(suitSM.inSuit){const on=suitSM.toggleHelmet();sound.click();notify(on?'Helmet camera':'Chase camera',1.1)}
+   if((e.key==='*'||k==='NumpadMultiply'||(k==='Digit8'&&e.shiftKey))&&!e.altKey&&!e.ctrlKey&&!e.metaKey){
+     if(suitSM.state===SUIT_STATES.UNSUITED&&!vehicleDoorAnim){
+       const curFloor=supportY(pilotPos.x,pilotPos.z,pilotPos.y)
+       const firmlyGrounded=isGenuinelyGrounded({
+         state:suitSM.state,
+         grounded:pilotGrounded,
+         vy:pilotVel.y,
+         heightAbove:pilotPos.y-curFloor,
+         motionState:pilotMotionState,
+         inVehicle:!!activeVehicle,
+         onVehicle:!!vehicleOnTop,
+         climbing:!!vehicleClimbPlan,
+         physicsActive:charPhys.isPhysicsActive,
+         sitting:!!activeSeat,
+         talking:!!activeNpc,
+       })
+       if(firmlyGrounded)beginGroundedSummon()
+       else beginAirborneDeploy()
+     }
      return
    }
+   if(k==='Digit8'&&!e.shiftKey&&!e.altKey&&!e.ctrlKey&&!e.metaKey){visitNovaCoast();return}
+   if(k==='KeyB'&&!e.altKey&&!e.ctrlKey&&!e.metaKey){
+     toggleHelmetView();return
+   }
+   if(k==='KeyV'&&suitSM.inSuit&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&!pressed('KeyA','KeyD')&&(flying||!pressed('KeyS'))){
+     toggleHelmetView();return
+   }
+   if(suitSM.helmetView&&suitSM.inSuit&&!e.altKey&&!e.ctrlKey&&!e.metaKey){
+     if(k==='KeyZ'){helmetHud.toggleScan();sound.click();return}
+     if(k==='Tab'){e.preventDefault();helmetHud.toggleLock();sound.click();return}
+   }
+   if(k==='KeyC'&&suitSM.state===SUIT_STATES.UNSUITED&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&!activeSeat&&!activeNpc&&!vehicleClimbPlan&&!vehicleDoorAnim){
+     pilotCrouching=!pilotCrouching
+     return
+   }
+   if(k==='Escape'&&activeNpc){
+     closeNpcDialog();return
+   }
+   if(k==='KeyF'&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&!activeSeat&&!activeNpc&&!vehicleDoorAnim){
+     if(suitSM.state===SUIT_STATES.DRIVING){exitVehicle();return}
+     if(suitSM.state===SUIT_STATES.UNSUITED&&!charPhys.isPhysicsActive&&!aegisPortals.isInside){
+       let nearCar=null,bestD=Infinity
+       for(const cv of novaVehicles.vehicles){
+         if(cv.occupied)continue
+         const d=Math.hypot(cv.x-pilotPos.x,cv.z-pilotPos.z)
+         if(d<=5.5&&d<bestD){bestD=d;nearCar=cv}
+       }
+       if(nearCar){enterVehicle(nearCar);return}
+       const cc=city.nearestCar(pilotPos,5.8)
+       if(cc){claimAndEnterCityCar(cc);return}
+     }
+     if(suitSM.state===SUIT_STATES.GROUNDED&&!flying&&landed&&!actions.busy&&!pier.riding){
+       let nearCar=null,bestD=Infinity
+       for(const cv of novaVehicles.vehicles){
+         if(cv.occupied)continue
+         const d=Math.hypot(cv.x-pos.x,cv.z-pos.z)
+         if(d<=5.5&&d<bestD){bestD=d;nearCar=cv}
+       }
+       if(nearCar){parkSuitAndEnterVehicle(nearCar);return}
+       const cc=city.nearestCar(pos,5.8)
+       if(cc){claimAndEnterCityCar(cc);return}
+     }
+   }
    if(k==='KeyE'&&!e.altKey&&!e.ctrlKey&&!e.metaKey){
-     if(suitSM.isTransitioning)return
+     if(suitSM.isTransitioning||vehicleClimbPlan||vehicleDoorAnim)return
+     if(activeNpc){closeNpcDialog();return}
      if(suitSM.state===SUIT_STATES.DRIVING){exitVehicle();return}
      if(suitSM.state===SUIT_STATES.UNSUITED){
+       if(vehicleOnTop){
+         vehicleClimbPlan=buildClimbDownPlan(pilotPos,vehicleOnTop,groundAt)
+         vehicleClimbTime=0;pilotVel.setScalar(0);pilotGrounded=false
+         return
+       }
+       if(activeSeat){
+         pilotPos.set(activeSeat.standPos.x,activeSeat.standPos.y,activeSeat.standPos.z)
+         pilotYaw=activeSeat.seatYaw;prevPilotYaw=pilotYaw;activeSeat=null;pilotGrounded=true
+         sound.click()
+         return
+       }
+       if(currentInteract){
+         const it=currentInteract
+         if(it.kind==='enterSuit'){beginSuitEnter();return}
+         if(it.kind==='door'){
+           if(it.target.isExitDoor){exitAegisPortal();return}
+           const opened=(aegisPortals.isInside?aegisPortals:novaInteriors).toggleDoor(it.target)
+           doorReachTimer=0.28;sound.click()
+           notify(opened?'Door opened':'Door closed',1.0)
+           return
+         }
+         if(it.kind==='light'){
+           const on=(aegisPortals.isInside?aegisPortals:novaInteriors).toggleLight(it.target)
+           doorReachTimer=0.22;sound.click()
+           notify(on?'Lights on':'Lights off',1.0)
+           return
+         }
+         if(it.kind==='storage'){
+           const opened=(aegisPortals.isInside?aegisPortals:novaInteriors).toggleStorage(it.target)
+           doorReachTimer=0.26;sound.click()
+           notify((opened?'Opened ':'Closed ')+it.target.label.toLowerCase(),1.0)
+           return
+         }
+         if(it.kind==='sit'){
+           activeSeat=it.target;pilotCrouching=false;pilotVel.setScalar(0)
+           pilotPos.set(it.target.worldPos.x,it.target.worldPos.y,it.target.worldPos.z)
+           pilotYaw=it.target.seatYaw;prevPilotYaw=pilotYaw
+           sound.click()
+           notify('Press E to stand up',1.8)
+           return
+         }
+         if(it.kind==='vehicle'){enterVehicle(it.target);return}
+         if(it.kind==='npc'){openNpcDialog(it.target);return}
+       }
+       if(!aegisPortals.isInside){
+         const portalEnt=aegisPortals.nearest(pilotPos,4.2)
+         if(portalEnt){enterAegisPortal(portalEnt);return}
+       }
        if(suitSM.canEnter(pilotPos)){beginSuitEnter();return}
        const car=novaVehicles.nearest(pilotPos)
        if(car){enterVehicle(car);return}
+       const cc=aegisPortals.isInside?null:city.nearestCar(pilotPos,5.8)
+       if(cc){claimAndEnterCityCar(cc);return}
        return
      }
-     if(suitSM.state===SUIT_STATES.GROUNDED&&!flying&&landed){beginSuitExit();return}
+     if(suitSM.state===SUIT_STATES.GROUNDED&&!flying&&landed){
+       const nearDoor=findNearestExtDoor(pos,3.6)
+       if(nearDoor&&!nearDoor.open){
+         novaInteriors.toggleDoor(nearDoor)
+         sound.click()
+         notify('Door opened — walk inside or press E to step out',1.8)
+         return
+       }
+       const portalEnt=aegisPortals.nearest(pos,4.2)
+       if(portalEnt){enterAegisPortal(portalEnt);return}
+       beginSuitExit();return
+     }
      if(flying){
        if(actions.holding)actions.input(k,yaw)
        else if(shockCD<=0&&actions.state.action!=='airdrop'){diving=true;vel.y=-62}
@@ -748,28 +1165,13 @@ async function launch(){
    if((k==='KeyI'||k==='Home')&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
      e.preventDefault();recallTower();return
    }
-   if(suitSM.state===SUIT_STATES.EXITING||suitSM.state===SUIT_STATES.ENTERING){
+   if(suitSM.state===SUIT_STATES.EXITING||suitSM.state===SUIT_STATES.ENTERING||suitSM.state===SUIT_STATES.AIRBORNE_DEPLOYMENT||suitSM.state===SUIT_STATES.GROUNDED_SUMMON){
      if(k==='Escape'||k==='KeyP')pause()
      return
    }
    keys.add(k)
    if(suitSM.state===SUIT_STATES.UNSUITED||suitSM.state===SUIT_STATES.DRIVING){
      if(k==='Escape'||k==='KeyP')pause()
-     if(suitSM.state===SUIT_STATES.UNSUITED&&!e.repeat){
-       if(k==='KeyF'){
-         charPhys.triggerFall('dive',{
-           x:pilotPos.x,y:pilotPos.y,z:pilotPos.z,yaw:pilotYaw,
-           vx:pilotVel.x,vy:pilotVel.y,vz:pilotVel.z,power:1.05
-         })
-         const sInfo=samplePilotSurface(pilotPos.x,pilotPos.z,pilotPos.y)
-         novaProps.emitBurst(pilotPos.x,pilotPos.y+0.08,pilotPos.z,sInfo.surface,1.2)
-         notify('Ragdoll dive   /   Move to recover',1.9)
-       }else if(k==='KeyK'){
-         if(charPhys.triggerStumble(-Math.sin(pilotYaw),-Math.cos(pilotYaw),0.82)){
-           notify('Stumble recovery',1.1)
-         }
-       }
-     }
      return
    }
    if(k==='Digit5'){gear.shield();return}
@@ -861,22 +1263,139 @@ async function launch(){
      const t=suitSM.transitionTime
      while(outLatchIdx<SUIT_OUT_LATCHES.length&&t>=SUIT_OUT_LATCHES[outLatchIdx])sound.latch(outLatchIdx++)
      const finished=suitSM.advanceExit(dt)
-     const a=suitSM.anchor,spot=suitExitSpot(a)
+     const a=suitSM.anchor,spot=exitEndSpot
      const walkU=T.MathUtils.smoothstep(suitSM.state===SUIT_STATES.UNSUITED?1:suitSM.transitionTime,0.54,1.66)
      const dist=Math.hypot(spot.x-a.x,spot.z-a.z)
      const stepSpd=dt>1e-4?Math.max(0,(walkU-exitPrevU)*dist/dt):0
      exitPrevU=walkU
      pilotRig.root.visible=suitSM.state===SUIT_STATES.UNSUITED||suitSM.transitionTime>=0.48
-     const px=T.MathUtils.lerp(a.x,spot.x,walkU),pz=T.MathUtils.lerp(a.z,spot.z,walkU)
-     pilotPos.set(px,supportY(px,pz,a.y),pz)
-     pilotYaw=a.yaw;prevPilotYaw=a.yaw
+     // Walk cleanly forward out of the open suit and stop permanently at the exact pre-clamped end position.
+     const px=walkU>=0.999?spot.x:T.MathUtils.lerp(a.x,spot.x,walkU)
+     const pz=walkU>=0.999?spot.z:T.MathUtils.lerp(a.z,spot.z,walkU)
+     const py=walkU>=0.999?spot.y:supportY(px,pz,a.y)
+     pilotPos.set(px,py,pz)
+     pilotYaw=spot.yaw;prevPilotYaw=spot.yaw
      pilotRig.root.position.copy(pilotPos)
      pilotRig.root.rotation.y=pilotYaw
-     pilotRig.pose(dt,{mode:walkU<0.995?'stepOut':'idle',speed:stepSpd,grounded:true,time,finish:finishes[a.suitIndex]??finishes[suit],accent:kit.color})
+     pilotRig.pose(dt,{mode:walkU<0.995?'stepOut':'idle',speed:walkU<0.995?stepSpd:0,grounded:true,time,finish:finishes[a.suitIndex]??finishes[suit],accent:kit.color})
      novaProps.update(dt)
      if(finished){
-       charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
-       notify('WASD / Arrows walk   /   F dive   /   K stumble   /   E enter',3.8)
+       pilotPos.set(spot.x,spot.y,spot.z)
+       pilotVel.setScalar(0);pilotGrounded=true;pilotMotionState='GROUNDED'
+       charPhys.reset(spot.x,spot.y,spot.z,spot.yaw)
+       notify('WASD / Arrows walk   /   * deploy',3.0)
+     }
+     return
+   }
+   if(suitSM.state===SUIT_STATES.GROUNDED_SUMMON){
+     const finished=suitSM.advanceGroundedSummon(dt)
+     const sample=sampleCompressedArrival(suitSM.transitionTime,summonStart,summonTarget)
+     // Compressed pod flies in smoothly -> touches down with soft dust -> unfolds into real open suit shell.
+     compressedPod.update({
+       visible:!finished&&sample.unfold<0.92,
+       x:sample.x,y:sample.y,z:sample.z,
+       yaw:suitSM.anchor.yaw,pitch:sample.pitch,roll:sample.roll,
+       unfold:sample.unfold,thrust:sample.thrust,
+       scale:1-sample.unfold*0.25,
+     })
+     if(sample.landed&&!summonDustDone){
+       summonDustDone=true
+       fx.dust(summonTarget,0.65)
+       sound.latch(0)
+       novaNpcs.startleNear(summonTarget,11)
+     }
+     pilotRig.root.position.copy(pilotPos)
+     pilotRig.root.rotation.y=pilotYaw
+     pilotRig.pose(dt,{mode:'idle',speed:0,grounded:true,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+     novaProps.update(dt)
+     novaInteriors.update(dt,pilotPos)
+     novaNpcs.update(dt,pilotPos,pilotPos)
+     novaVehicles.updateDoors(dt)
+     if(finished){
+       compressedPod.hide()
+       enterLatchIdx=0;enterPrevU=0
+       pos.set(suitSM.anchor.x,suitSM.anchor.y,suitSM.anchor.z)
+       yaw=suitSM.anchor.yaw
+       notify('Suiting up...',2.0)
+     }
+     return
+   }
+   if(suitSM.state===SUIT_STATES.AIRBORNE_DEPLOYMENT){
+     const t=suitSM.transitionTime
+     while(deployLatchIdx<DEPLOY_LATCHES.length&&t>=DEPLOY_LATCHES[deployLatchIdx])sound.latch(deployLatchIdx++)
+     const finished=suitSM.advanceDeploy(dt)
+     const st=suitSM.enterStart
+     const poseP=suitSM.deployPoseProgress
+     const asmT=suitSM.deployAssembleTime
+     const takeoffP=suitSM.deployTakeoffProgress
+     const fwdX=-Math.sin(st.yaw),fwdZ=-Math.cos(st.yaw)
+     const floorY=supportY(pos.x,pos.z,pos.y)
+     const heightAbove=pos.y-floorY
+     // Smoothly ignite repulsor cushion only as legs/helmet lock or near the ground.
+     const lockFire=T.MathUtils.smoothstep(asmT,2.08,2.90)
+     const proxFire=heightAbove<5.0&&deployVel.y<0?T.MathUtils.smoothstep(5.0,0.8,heightAbove):0
+     const deployFire=Math.max(lockFire,proxFire)*(1-T.MathUtils.smoothstep(takeoffP,0.25,1.0))
+     // Monotonically right the pilot upright into a solid suit-ready stance — never tip back flat.
+     const deployStand=T.MathUtils.smoothstep(asmT,2.18,3.00)
+     // Continuous gravity descent decelerating smoothly onto the exact assembly position
+     // (zero forced forward launch or unwanted drift when SuitUp completes).
+     const drag=Math.exp(-dt*(asmT>2.05?4.5:0.42))
+     deployVel.x*=drag;deployVel.z*=drag
+     if(takeoffP<=0){
+       const cushion=deployFire*(deployVel.y<0?Math.min(20,Math.abs(deployVel.y)*3.2):0)
+       deployVel.y=Math.max(-46,deployVel.y+(-11.2+cushion)*dt)
+       pos.addScaledVector(deployVel,dt)
+       const minBootY=floorY+0.021
+       if(pos.y<minBootY){
+         pos.y=minBootY
+         if(deployVel.y<0)deployVel.y=0
+       }
+     }else{
+       // Settle gently in place during the final locking/standing window (no forward fly-away).
+       deployVel.x=damp(deployVel.x,0,7.5,dt)
+       deployVel.z=damp(deployVel.z,0,7.5,dt)
+       deployVel.y=damp(deployVel.y,0,heightAbove<=1.4?9.5:6.0,dt)
+       pos.addScaledVector(deployVel,dt)
+       if(pos.y<floorY+0.021){pos.y=floorY+0.021;deployVel.y=0}
+     }
+     yaw=st.yaw
+     pilotPos.copy(pos)
+     pilotYaw=st.yaw
+     pilotRig.root.position.copy(pilotPos)
+     pilotRig.root.rotation.y=pilotYaw
+     // Hide bare pilot right as chest & Arc core armour seal around torso (asmT >= 1.44).
+     pilotRig.root.visible=asmT<1.44
+     pilotRig.pose(dt,{mode:'deployFly',deployPose:poseP,grounded:false,vy:deployVel.y,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+     hero.root.position.copy(pos)
+     hero.root.rotation.y=yaw
+     if(deployFire>0.35&&heightAbove<4.5&&takeoffP<0.7){
+       fx.dust(new V(pos.x,floorY+0.05,pos.z),0.45+deployFire*0.35)
+     }
+     if(takeoffP>0.04&&takeoffP<0.38){
+       glare=Math.max(glare,0.12*(1-takeoffP))
+     }
+     novaProps.update(dt)
+     if(finished){
+       const finalFloor=supportY(pos.x,pos.z,pos.y)
+       const groundedFinish=(pos.y-finalFloor)<=1.25
+       hero.assembly.close()
+       hero.root.rotation.x=0
+       pilotRig.root.visible=false
+       vel.setScalar(0)
+       boost=0;boostLift=0;wasBoost=false;opening=0
+       pilotMotionState='GROUNDED'
+       if(groundedFinish){
+         pos.y=finalFloor+0.021
+         flying=false;landed=true;diving=false
+         fx.dust(pos,0.55)
+       }else{
+         flying=true;landed=false;diving=false
+       }
+       heading.copy(direction(yaw,0));lateral.set(Math.cos(yaw),0,-Math.sin(yaw))
+       camDist=4.4;offset=0.65;camera.fov=59;suitCamBlend=0.85;deployCamBlend=0
+       charPhys.reset(pos.x,pos.y,pos.z,yaw)
+       shake=Math.max(shake,0.04)
+       notify('Suit online',1.8)
      }
      return
    }
@@ -902,6 +1421,9 @@ async function launch(){
      pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw
      pilotRig.pose(dt,{mode:suitT<0?'stepIn':'idle',speed:stepSpd,grounded:true,time,finish:finishes[a.suitIndex]??finishes[suit],accent:kit.color})
      novaProps.update(dt)
+     novaInteriors.update(dt,pilotPos)
+     novaNpcs.update(dt,pilotPos,pilotPos)
+     novaVehicles.updateDoors(dt)
      if(finished){
        hero.assembly.close()
        pos.set(a.x,a.y,a.z);yaw=a.yaw;vel.setScalar(0);flying=false;landed=true
@@ -926,9 +1448,104 @@ async function launch(){
        yaw=v.yaw
      }
      novaProps.update(dt)
+     novaInteriors.update(dt,pilotPos)
+     novaNpcs.update(dt,pilotPos,pilotPos)
+     novaVehicles.updateDoors(dt)
      return
    }
    if(suitSM.state===SUIT_STATES.UNSUITED){
+     novaInteriors.update(dt,pilotPos)
+     novaNpcs.update(dt,pilotPos,pilotPos)
+     novaVehicles.updateDoors(dt)
+     if(doorReachTimer>0)doorReachTimer=Math.max(0,doorReachTimer-dt)
+     if(vehicleDoorAnim){
+       const va=vehicleDoorAnim
+       va.t+=dt
+       const u=Math.min(1,va.t/Math.max(0.01,va.dur))
+       const e=u*u*(3-2*u)
+       const v=va.v
+       if(va.kind==='enter'){
+         const seat=new V()
+         novaVehicles.seatWorld(v,seat)
+         if(u<0.42){
+           const p=u/0.42
+           pilotPos.set(T.MathUtils.lerp(va.startX,va.doorX,p),T.MathUtils.lerp(va.startY,va.doorY,p),T.MathUtils.lerp(va.startZ,va.doorZ,p))
+           pilotYaw=va.targetYaw
+           pilotRig.pose(dt,{mode:'doorReach',grounded:true,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+         }else{
+           const p=(u-0.42)/0.58
+           const pe=p*p*(3-2*p)
+           pilotPos.set(T.MathUtils.lerp(va.doorX,seat.x,pe),T.MathUtils.lerp(va.doorY,seat.y,pe),T.MathUtils.lerp(va.doorZ,seat.z,pe))
+           pilotYaw=va.targetYaw
+           pilotRig.pose(dt,{mode:'sit',grounded:true,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+           if(p>0.65)novaVehicles.setDoorOpen(v.id,false)
+         }
+         pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+         if(u>=1){
+           if(suitSM.enterVehicle(v.id)){
+             activeVehicle=novaVehicles.occupy(v.id,true)
+             notify(v.label+'   /   E to exit',2.2)
+           }
+           vehicleDoorAnim=null
+         }
+       }else{
+         pilotPos.set(T.MathUtils.lerp(va.startX,va.endX,e),T.MathUtils.lerp(va.startY,va.endY,e),T.MathUtils.lerp(va.startZ,va.endZ,e))
+         pilotYaw=va.targetYaw;prevPilotYaw=va.targetYaw
+         pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+         pilotRig.pose(dt,{mode:u<0.45?'sit':'idle',grounded:u>0.6,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+         if(u>0.68)novaVehicles.setDoorOpen(v.id,false)
+         if(u>=1){
+           pilotPos.set(va.endX,va.endY,va.endZ)
+           pilotVel.setScalar(0);pilotGrounded=true;pilotMotionState='GROUNDED'
+           charPhys.reset(va.endX,va.endY,va.endZ,va.targetYaw)
+           vehicleDoorAnim=null
+         }
+       }
+       novaProps.update(dt)
+       return
+     }
+     if(activeSeat){
+       pilotPos.set(activeSeat.worldPos.x,activeSeat.worldPos.y,activeSeat.worldPos.z)
+       pilotYaw=activeSeat.seatYaw;pilotVel.setScalar(0);pilotGrounded=true
+       pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+       pilotRig.pose(dt,{mode:'sit',grounded:true,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+       novaProps.update(dt)
+       return
+     }
+     if(activeNpc){
+       pilotVel.setScalar(0);pilotGrounded=true
+       pilotRig.root.position.copy(pilotPos);pilotRig.root.rotation.y=pilotYaw;pilotRig.root.visible=true
+       pilotRig.pose(dt,{mode:'talk',grounded:true,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+       novaProps.update(dt)
+       return
+     }
+     if(vehicleClimbPlan){
+       const cv=novaVehicles.vehicles.find(c=>c.id===vehicleClimbPlan.vehicleId)
+       if(!cv||cv.occupied||Math.abs(cv.speed||0)>0.6){
+         vehicleClimbPlan=null;vehicleClimbTime=0;vehicleOnTop=null;pilotGrounded=true
+       }else{
+         vehicleClimbTime+=dt
+         const s=sampleClimbPose(vehicleClimbPlan,vehicleClimbTime,cv)
+         pilotPos.set(s.x,s.y,s.z)
+         pilotYaw=s.yaw;prevPilotYaw=s.yaw;pilotVel.setScalar(0)
+         pilotRig.root.visible=true
+         pilotRig.root.position.copy(pilotPos)
+         pilotRig.root.rotation.y=pilotYaw
+         pilotRig.pose(dt,{mode:s.mode,climbPhase:s.phase,grounded:false,time,finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color})
+         novaProps.update(dt)
+         if(s.done){
+           if(vehicleClimbPlan.kind==='climbUp'){
+             vehicleOnTop=cv;pilotGrounded=true;pilotMotionState='GROUNDED'
+             notify('WASD walk on car   /   F climb down',2.4)
+           }else{
+             vehicleOnTop=null;pilotGrounded=true;pilotMotionState='GROUNDED'
+             charPhys.reset(pilotPos.x,pilotPos.y,pilotPos.z,pilotYaw)
+           }
+           vehicleClimbPlan=null;vehicleClimbTime=0
+         }
+         return
+       }
+     }
      const forward=clamp((touch?.forward||pad?.forward||0)+(+pressed('KeyW','ArrowUp')-pressed('KeyS','ArrowDown')),-1,1)
      const side=clamp((touch?.side||pad?.side||0)+(+pressed('KeyD','ArrowRight')-pressed('KeyA','ArrowLeft')),-1,1)
      const wishMove=Math.abs(forward)>0.1||Math.abs(side)>0.1||pressed('Space')
@@ -944,6 +1561,8 @@ async function launch(){
        pilotVel.setScalar(0)
        pilotGrounded=physSnap.state!==CHAR_STATES.RAGDOLL
        lastPilotSurfaceId=physSnap.surface?.id||'concrete'
+       impactVignette.style.opacity=String(Math.min(0.45,(physSnap.lastImpactStrength||0)*0.45).toFixed(3))
+       if((physSnap.lastImpactStrength||0)>0.35)shake=Math.max(shake,physSnap.lastImpactStrength*0.032)
        novaProps.update(dt,{charPhys})
        pilotRig.root.visible=true
        pilotRig.root.position.copy(pilotPos)
@@ -956,39 +1575,82 @@ async function launch(){
      const surfInfo=samplePilotSurface(pilotPos.x,pilotPos.z,pilotPos.y)
      const surf=surfInfo.surface
      lastPilotSurfaceId=surf.id
-     const maxSpd=(pilotRunning?7.4:4.2)*(surf.moveScale??1)
+     const maxSpd=(pilotCrouching?2.4:pilotRunning?7.6:4.2)*(surf.moveScale??1)
      const fwd=new V(-Math.sin(yaw),0,-Math.cos(yaw))
      const lat=new V(Math.cos(yaw),0,-Math.sin(yaw))
      const wish=fwd.multiplyScalar(forward).addScaledVector(lat,side)
      if(wish.lengthSq()>1)wish.normalize()
-     const traction=surf.id==='mud'?7.5:surf.id==='shallowWater'?6.2:surf.id==='sand'?9.5:14
-     pilotVel.x=damp(pilotVel.x,wish.x*maxSpd,traction,dt)
-     pilotVel.z=damp(pilotVel.z,wish.z*maxSpd,traction,dt)
+     // Asymmetric acceleration/deceleration so stopping glides smoothly into the final footstep
+     // instead of abruptly braking mid-stride.
+     const hasWish=wish.lengthSq()>0.01
+     const baseRate=hasWish?10.5:5.4
+     const surfMult=surf.id==='mud'?0.58:surf.id==='shallowWater'?0.48:surf.id==='sand'?0.72:1.0
+     const accelRate=baseRate*surfMult
+     pilotVel.x=damp(pilotVel.x,wish.x*maxSpd,accelRate,dt)
+     pilotVel.z=damp(pilotVel.z,wish.z*maxSpd,accelRate,dt)
+     if(!hasWish&&Math.hypot(pilotVel.x,pilotVel.z)<0.04){pilotVel.x=0;pilotVel.z=0}
      // Mild downhill slope gravity assist on steep ramps/beach dunes.
      if(pilotGrounded&&surfInfo.ny<surf.slopeSlipCos){
        const slip=(1-surfInfo.ny)*9.5*dt
        pilotVel.x+=surfInfo.nx*slip;pilotVel.z+=surfInfo.nz*slip
      }
-     if(pilotGrounded&&pressed('Space')){pilotVel.y=7.2*(surf.id==='mud'?0.86:1);pilotGrounded=false}
+     if(pilotGrounded&&pressed('Space')){pilotVel.y=7.2*(surf.id==='mud'?0.86:1);pilotGrounded=false;pilotCrouching=false;pilotMotionState='JUMPING'}
      pilotVel.y=Math.max(-34,pilotVel.y-(surf.id==='shallowWater'?16:22)*dt)
-     pilotPos.addScaledVector(pilotVel,dt)
-     pilotPos.x=clamp(pilotPos.x,-890,1950)
-     pilotPos.z=clamp(pilotPos.z,-1230,815)
-     novaCoast.separate(pilotPos,0.42)
-     const hSpeed=Math.hypot(pilotVel.x,pilotVel.z)
-     if(hSpeed>0.12){
-       const moveDir=new V(pilotVel.x/hSpeed,0,pilotVel.z/hSpeed)
-       const wall=blocks.ray(new V(pilotPos.x,pilotPos.y+0.9,pilotPos.z),moveDir,0.48,0.12)
-       if(wall&&wall.normal.y<0.6)pilotPos.addScaledVector(wall.normal,0.48-wall.distance)
+     // Swept CCD capsule movement against Nova Coast buildings, enterable interiors, closed doors, parked vehicles, and AEGIS blocks.
+     const prevX=pilotPos.x,prevZ=pilotPos.z
+     const wasAirborne=!pilotGrounded,preLandVy=pilotVel.y
+     // Integrate vertical velocity (moveCapsuleSwept only handles horizontal X/Z!).
+     pilotPos.y+=pilotVel.y*dt
+     moveCapsuleSwept(pilotPos,pilotVel,dt,{
+       radius:PILOT_RADIUS,
+       height:PILOT_HEIGHT,
+       aabbs:pilotWorldAABBs(pilotPos.x,pilotPos.z),
+       vehicles:novaVehicles.vehicles,
+       ignoreVehicleId:vehicleOnTop?.id??null,
+       rayWall:rayPilotWall,
+       iters:4
+     })
+     if(!aegisPortals.isInside){
+       pilotPos.x=clamp(pilotPos.x,-890,1950)
+       pilotPos.z=clamp(pilotPos.z,-1230,815)
      }
-     const floorInfo=samplePilotSurface(pilotPos.x,pilotPos.z,pilotPos.y)
-     const floorY=floorInfo.y-(floorInfo.surface?.sink??0)
-     if(floorY<-1.75&&!novaCoast.isLand(pilotPos.x,pilotPos.z)){
-       pilotPos.x-=pilotVel.x*dt;pilotPos.z-=pilotVel.z*dt;pilotVel.x=0;pilotVel.z=0
-     }else if(pilotPos.y<=floorY||(pilotGrounded&&pilotVel.y<=0&&pilotPos.y-floorY<=0.22)){
+     const hSpeed=Math.hypot(pilotVel.x,pilotVel.z)
+     let floorInfo=samplePilotSurface(pilotPos.x,pilotPos.z,pilotPos.y)
+     let floorY=floorInfo.y-(floorInfo.surface?.sink??0)
+     if(vehicleOnTop){
+       if(vehicleOnTop.occupied||Math.abs(vehicleOnTop.speed||0)>0.6){
+         vehicleOnTop=null
+       }else{
+         const vm=getVehicleDeckMetrics(vehicleOnTop)
+         const loc=worldToVehicleLocal(pilotPos,vehicleOnTop)
+         if(Math.abs(loc.lx)>vm.halfW+0.08||Math.abs(loc.lz)>vm.halfL+0.08){
+           // Smoothly climb down off the vehicle edge rather than dropping through geometry.
+           vehicleClimbPlan=buildClimbDownPlan(pilotPos,vehicleOnTop,groundAt)
+           vehicleClimbTime=0;pilotVel.setScalar(0);pilotGrounded=false
+           sound.click()
+           return
+         }
+         floorY=(vehicleOnTop.y??0)+surfaceHeightAtLocal(loc.lx,loc.lz,vm)
+       }
+     }
+     if(!aegisPortals.isInside&&floorY<-1.75&&!novaCoast.isLand(pilotPos.x,pilotPos.z)){
+       // Soft ocean edge: stop outward drift without snapping back.
+       pilotPos.x=prevX;pilotPos.z=prevZ;pilotVel.x=0;pilotVel.z=0
+     }else if(pilotPos.y<=floorY||(pilotGrounded&&pilotVel.y<=0&&pilotPos.y-floorY<=0.38)){
+       if(wasAirborne&&preLandVy<-3.0){
+         pilotLandTimer=clamp(Math.abs(preLandVy)*0.032,0.14,0.34)
+         pilotMotionState='LANDING'
+       }
        pilotPos.y=floorY;pilotVel.y=0;pilotGrounded=true
-     }else if(pilotPos.y-floorY>0.26){
+     }else if(pilotPos.y-floorY>0.38){
        pilotGrounded=false
+       pilotMotionState=pilotVel.y>0.6?'JUMPING':'FALLING'
+     }
+     if(pilotLandTimer>0){
+       pilotLandTimer=Math.max(0,pilotLandTimer-dt)
+       if(pilotLandTimer<=0&&pilotGrounded)pilotMotionState='GROUNDED'
+     }else if(pilotGrounded){
+       pilotMotionState='GROUNDED'
      }
      // Subtle water/sand/mud contact splashes while briskly moving.
      wadeSplashCD-=dt
@@ -996,7 +1658,7 @@ async function launch(){
        wadeSplashCD=pilotRunning?0.16:0.28
        novaProps.emitBurst(pilotPos.x,pilotPos.y+0.04,pilotPos.z,floorInfo.surface,hSpeed*0.18)
      }
-     if(hSpeed>0.2){
+     if(hSpeed>0.16){
        const wantYaw=Math.atan2(-pilotVel.x,-pilotVel.z)
        const dy=Math.atan2(Math.sin(wantYaw-pilotYaw),Math.cos(wantYaw-pilotYaw))
        pilotYaw+=dy*(1-Math.exp(-dt*12))
@@ -1006,6 +1668,8 @@ async function launch(){
        if(pilotGrounded&&pilotRunning&&floorInfo.surface.id==='mud'&&pilotTurnRate>4.8&&hSpeed>3.6&&charPhys.state===CHAR_STATES.NORMAL){
          charPhys.triggerStumble(pilotVel.x/hSpeed,pilotVel.z/hSpeed,0.68)
        }
+     }else{
+       pilotTurnRate=damp(pilotTurnRate,0,10,dt)
      }
      // Two-way prop interaction before physics sync so bumps feel snappy & alive.
      novaProps.update(dt,{walkerPos:pilotPos,walkerVel:pilotVel})
@@ -1013,13 +1677,16 @@ async function launch(){
        anchorPos:pilotPos,anchorYaw:pilotYaw,vel:pilotVel,grounded:pilotGrounded,
        wishStandUp:wishMove,sampleSurface:samplePilotSurface,collideWall:collidePilotWall
      })
+     impactVignette.style.opacity=String(Math.min(0.45,(physSnap.lastImpactStrength||0)*0.45).toFixed(3))
      const slopePitch=clamp((floorInfo.nx*(-Math.sin(pilotYaw))+floorInfo.nz*(-Math.cos(pilotYaw)))*1.4,-0.35,0.35)
      pilotRig.root.visible=true
      pilotRig.root.position.copy(pilotPos)
      pilotRig.root.rotation.y=pilotYaw
      pilotRig.pose(dt,{
-       speed:hSpeed,running:pilotRunning,grounded:pilotGrounded,time,
+       mode:doorReachTimer>0?'doorReach':pilotCrouching?'crouch':'walk',
+       speed:hSpeed,running:pilotRunning&&!pilotCrouching,grounded:pilotGrounded,time,turnRate:pilotTurnRate,
        stumble:physSnap.stumbleStrength,surfaceId:floorInfo.surface.id,slopePitch,vy:pilotVel.y,
+       landing:pilotLandTimer>0?clamp(pilotLandTimer/0.26,0,1):0,
        finish:finishes[suitSM.anchor.suitIndex]??finishes[suit],accent:kit.color
      })
      if(physSnap.ragdollBlend>0.005)pilotRig.applyPhysics(physSnap)
@@ -1161,7 +1828,11 @@ async function launch(){
        pos.addScaledVector(v,moved)
        if(impact.normal.y>.7&&vel.y<0){
          landed=true
-         if(climb<0||!flying){flying=false;if(vel.y< -17){shake=.11;sound.impact()}}
+         if((climb<=0||!flying)&&!diving){
+           flying=false
+           if(acro.name)acro.cancel()
+           if(vel.y< -17){shake=.11;sound.impact()}
+         }
        }
        const n=impact.normal,into=Math.min(0,vel.dot(n))
        vel.addScaledVector(n,-into)
@@ -1196,6 +1867,19 @@ async function launch(){
        }
      }
    }
+   // Enforce solid collision against ALL Nova Coast buildings, enterable interiors,
+   // shipping containers, and vehicles while suited so the armor stops right in front.
+   const suitColHit=resolveCapsuleAt(pos,vel,{
+     radius:0.42,
+     height:1.90,
+     aabbs:pilotWorldAABBs(pos.x,pos.z),
+     vehicles:novaVehicles.vehicles,
+     iters:4,
+   })
+   if(suitColHit&&!flying){
+     const vn=vel.x*suitColHit.nx+vel.z*suitColHit.nz
+     if(vn<0){vel.x-=suitColHit.nx*vn;vel.z-=suitColHit.nz*vn}
+   }
    // A resting boot can still be closer to a roof than the collision
    // margin while gravity moves it less than a millimetre per tick. Test
    // support directly, including the first frame of a backward step.
@@ -1210,7 +1894,7 @@ async function launch(){
      flying=true;landed=diving=false;preload=deckLoad=0
      if(acro.name)acro.cancel()
    }
-   let floor=land.ground(pos.x,pos.z)
+   let floor=groundAt(pos.x,pos.z)
    if(diving&&(landed||pos.y<=floor+.03)){
      diving=false;vel.setScalar(0);pos.y=Math.max(floor+.08,pos.y)
      const p=eye(),r=12*kit.damage
@@ -1219,13 +1903,16 @@ async function launch(){
      if(actions.incidents.active)actions.incidents.area(p,r,100*kit.damage,down,'slam')
      fx.wave(p,r);fx.hit(p,up,2);sound.impact(true)
      shake=.32;glare=1;shockCD=3.6;flying=true
-     floor=land.ground(pos.x,pos.z)
+     floor=groundAt(pos.x,pos.z)
    }
-   if(pos.y<=floor+.025){
+   if(pos.y<=floor+.035){
      if(vel.y< -14&&city.ground(pos.x,pos.z)===0){shake=.09;sound.impact()}
      pos.y=floor+.021;vel.y=Math.max(0,vel.y)
      if(!novaCoast.isLand(pos.x,pos.z)&&land.ground.isWater(pos.x,pos.z)){pos.y=Math.max(pos.y,floor+.2);flying=true}
-     else if(climb<=0||rolling||preload>0){flying=false;landed=true}
+     else if(climb<=0||rolling||preload>0){
+       flying=false;landed=true
+       if(acro.name)acro.cancel()
+     }
    }
    if(pos.y>CEILING){pos.y=CEILING;vel.y=Math.min(0,vel.y)}
    if(pos.x<-895||pos.x>1960||pos.z>895||pos.z< -1311){
@@ -1233,10 +1920,19 @@ async function launch(){
      notify('City limits   /   R to return',1.4)
    }
    suitSM.syncFlight(flying,landed)
+   // Immediately shut off boosters, ignition glow, and speed lines on touchdown.
+   if(landed&&!flying){boost=0;boostLift=0;wasBoost=false;opening=0}
+   const justLanded=landed&&!flying&&priorAir
+   if(justLanded)landingAlertTimer=2.0
+   if(landingAlertTimer>0)landingAlertTimer=Math.max(0,landingAlertTimer-dt)
    aim=damp(aim,+rmb,13,dt)
    const raised=((lmb||rmb||queuedShot)&&actions.canFire)||(rupture&&rupture.age<.5)
    fire=damp(fire,raised?1:0,raised?42:9,dt)
    landing=damp(landing,0,6,dt)
+   if(justLanded&&!diving){
+     const dustStrength=clamp(.42+Math.max(0,-fall)*.055,.42,1.35)
+     fx.dust(pos,dustStrength)
+   }
    if(landed&&priorAir&&fall<-3){
      if(fall< -8)alarm(pos,clamp(11-fall*.61,16,42))
      if(suit===2&&fall< -17){
@@ -1246,7 +1942,6 @@ async function launch(){
      }
      landing=clamp(-fall*.06,0,1)
      boostLift=0
-     if(!diving)fx.wash(pos,kit.color,.25+.71*landing,true)
    }
    // A shallow, fast arrival transfers momentum into a two-foot skid.
    // Pick the leading leg from lateral travel and keep it through recovery.
@@ -1300,7 +1995,7 @@ async function launch(){
    }
  }
  function pose(dt){
-   hero.root.position.copy(pos);hero.root.rotation.y=yaw
+   hero.root.position.copy(pos);hero.root.rotation.y=yaw;hero.root.rotation.x=0
    if(mode==='home'){
      hero.root.position.set(0,.028,0)
      hero.root.rotation.y=displayYaw+.045*Math.sin(time*.47)+.18*poseFlash
@@ -1312,12 +2007,50 @@ async function launch(){
      hero.update(dt,{time,suit,showcase:true,inspection:zoom,fly:1,assembly:suitTime})
      return
    }
+   if(suitSM.state===SUIT_STATES.GROUNDED_SUMMON){
+     const a=suitSM.anchor
+     const showOpenShell=suitSM.transitionTime>=GROUNDED_SUMMON_FLY_DURATION
+     hero.root.visible=showOpenShell
+     if(showOpenShell){
+       hero.root.position.set(a.x,a.y,a.z)
+       hero.root.rotation.y=a.yaw
+       hero.update(dt,{time,suit:a.suitIndex,fly:0,grounded:true,run:0,speed:0,assembly:-1,assemblyOpen:a.openTime})
+     }
+     shade.visible=false
+     return
+   }
    if(suitSM.state===SUIT_STATES.EXITING||suitSM.state===SUIT_STATES.UNSUITED||suitSM.state===SUIT_STATES.DRIVING){
      const a=suitSM.anchor
-     hero.root.visible=true
+     hero.root.visible=a.exists&&!a.occupied
      hero.root.position.set(a.x,a.y,a.z)
      hero.root.rotation.y=a.yaw
-     hero.update(dt,{time,suit:a.suitIndex,fly:0,grounded:true,run:0,speed:0,assembly:-1,assemblyOpen:a.openTime})
+     if(hero.root.visible)hero.update(dt,{time,suit:a.suitIndex,fly:0,grounded:true,run:0,speed:0,assembly:-1,assemblyOpen:a.openTime})
+     shade.visible=false
+     return
+   }
+   if(suitSM.state===SUIT_STATES.AIRBORNE_DEPLOYMENT){
+     const a=suitSM.anchor
+     const asmT=suitSM.deployAssembleTime
+     const takeoffP=suitSM.deployTakeoffProgress
+     hero.root.visible=asmT>=0
+     hero.root.position.copy(pos)
+     hero.root.rotation.y=yaw
+     if(asmT>=0){
+       const floorY=supportY(pos.x,pos.z,pos.y)
+       const heightAbove=pos.y-floorY
+       const lockFire=T.MathUtils.smoothstep(asmT,2.08,2.90)
+       const proxFire=heightAbove<5.0&&deployVel.y<0?T.MathUtils.smoothstep(5.0,0.8,heightAbove):0
+       const deployFire=Math.max(lockFire,proxFire)*(1-T.MathUtils.smoothstep(takeoffP,0.25,1.0))
+       const deployStand=T.MathUtils.smoothstep(asmT,2.18,3.00)
+       hero.update(dt,{
+         time,suit:a.suitIndex,fly:1,grounded:false,run:0,
+         speed:Math.max(8,takeoffP*24),boost:deployFire*0.72,
+         pitch:-0.12+takeoffP*0.36,
+         assembly:-1,assemblyOpen:-1,assemblyClose:-1,
+         assemblyDeploy:asmT,deployTakeoff:takeoffP,
+         deployFire,deployStand
+       })
+     }
      shade.visible=false
      return
    }
@@ -1399,6 +2132,48 @@ async function launch(){
      zoom=damp(zoom,zoomTarget,8,dt);poseFlash=damp(poseFlash,0,5,dt)
      bay.update(camera,time,zoom,dt)
      return
+   }else if(suitSM.state===SUIT_STATES.AIRBORNE_DEPLOYMENT){
+     const takeoffP=suitSM.deployTakeoffProgress
+     const dStage=suitSM.deployStage
+     deployCamBlend=damp(deployCamBlend,1,4.5,dt)
+     // Stage-aware heroic framing: rear-3/4 for back/shoulders -> flank arc for chest/arms/legs -> close front-3/4 for helmet lock -> chase for takeoff.
+     let goalOrbit=0.82,goalDist=4.8,goalElev=0.62,goalFov=56
+     if(dStage==='prep'){goalOrbit=0.72;goalDist=4.5;goalElev=0.45;goalFov=55}
+     else if(dStage==='back'||dStage==='shoulders'){goalOrbit=2.35;goalDist=4.7;goalElev=0.85;goalFov=56}
+     else if(dStage==='chest'||dStage==='arms'){goalOrbit=1.12;goalDist=4.9;goalElev=0.68;goalFov=57}
+     else if(dStage==='waist'||dStage==='legs'){goalOrbit=1.45;goalDist=5.2;goalElev=0.58;goalFov=58}
+     else if(dStage==='helmet'||dStage==='locking'){goalOrbit=0.58;goalDist=3.8;goalElev=0.62;goalFov=52}
+     else if(dStage==='takeoff'){goalOrbit=0.10;goalDist=4.4;goalElev=1.28;goalFov=64}
+     const orbitA=T.MathUtils.lerp(goalOrbit,0.10,takeoffP)
+     const dist=T.MathUtils.lerp(goalDist,4.4,takeoffP)
+     const elev=T.MathUtils.lerp(goalElev,1.28,takeoffP)
+     const base=pos.clone().addScaledVector(up,1.12)
+     const ang=yaw+orbitA
+     const offsetVec=new V(Math.sin(ang)*dist,elev,Math.cos(ang)*dist)
+     const camTarget=base.clone().add(offsetVec)
+     camTarget.y=Math.max(camTarget.y,supportY(camTarget.x,camTarget.z,pos.y)+0.45)
+     const wall=trace(base,offsetVec.clone().normalize(),offsetVec.length(),0.18,true)
+     if(wall)camTarget.copy(base).addScaledVector(offsetVec.clone().normalize(),Math.max(0.8,wall.distance-0.14))
+     camera.position.lerp(camTarget,1-Math.exp(-dt*(3.6+deployCamBlend*2.4)))
+     camera.lookAt(base)
+     camera.fov=damp(camera.fov,T.MathUtils.lerp(goalFov,64,takeoffP),4.8,dt)
+     camera.updateProjectionMatrix();camera.updateMatrixWorld()
+     return
+   }else if(suitSM.state===SUIT_STATES.GROUNDED_SUMMON){
+     // Smoothly frame both the standing pilot and incoming Mark VII compressed pod!
+     const look=new V(
+       (pilotPos.x+suitSM.anchor.x)*0.5,
+       pilotPos.y+1.25,
+       (pilotPos.z+suitSM.anchor.z)*0.5,
+     )
+     const back=direction(yaw,pitch).multiplyScalar(-4.9)
+     const camTarget=look.clone().add(back)
+     camTarget.y=Math.max(camTarget.y,supportY(camTarget.x,camTarget.z,pilotPos.y)+0.65)
+     camera.position.lerp(camTarget,1-Math.exp(-dt*7))
+     camera.lookAt(look)
+     camera.fov=damp(camera.fov,62,6,dt)
+     camera.updateProjectionMatrix();camera.updateMatrixWorld()
+     return
    }else if(suitSM.state===SUIT_STATES.EXITING||suitSM.state===SUIT_STATES.ENTERING){
      // Keep the exact same camera angle and environment — smoothly track the
      // same pilot stepping out of and back into the open armor shell.
@@ -1436,7 +2211,7 @@ async function launch(){
    }else if(suitSM.state===SUIT_STATES.DRIVING&&activeVehicle){
      const v=activeVehicle
      const back=new V(Math.sin(v.yaw),0,Math.cos(v.yaw))
-     const camTarget=new V(v.x,v.y+2.55,v.z).addScaledVector(back,6.9)
+     const camTarget=new V(v.x,v.y+2.35,v.z).addScaledVector(back,6.2)
      camTarget.y=Math.max(camTarget.y,groundAt(camTarget.x,camTarget.z)+0.6)
      camera.position.lerp(camTarget,1-Math.exp(-dt*9))
      camera.lookAt(v.x,v.y+1.15,v.z)
@@ -1445,14 +2220,17 @@ async function launch(){
      camera.updateProjectionMatrix();camera.updateMatrixWorld()
      return
    }else if(suitSM.helmetView&&suitSM.inSuit){
-     const eyePos=pos.clone().addScaledVector(up,1.62)
-     camera.position.copy(eyePos)
-     camera.rotation.set(pitch,yaw,bank*.09,'YXZ')
-     camera.fov=damp(camera.fov,72+boost*10,8,dt)
-     hero.root.visible=false
+     helmetCamBlend=damp(helmetCamBlend,1,10,dt)
+     const bob=landed?Math.sin(time*9)*0.015*Math.min(1,Math.hypot(vel.x,vel.z)/5):0
+     _hlmEye.set(pos.x,pos.y+1.62+bob,pos.z)
+     camera.position.lerp(_hlmEye,helmetCamBlend>0.98?1:1-Math.exp(-dt*14))
+     camera.rotation.set(pitch,yaw,bank*0.08,'YXZ')
+     camera.fov=damp(camera.fov,72+boost*8,8,dt)
+     hero.root.visible=helmetCamBlend<0.72
      camera.updateProjectionMatrix();camera.updateMatrixWorld()
      return
    }else{
+     helmetCamBlend=helmetCamBlend>0.002?damp(helmetCamBlend,0,12,dt):0
      hero.root.visible=true
      const skill=actions.state,core=skill.action==='chest'?Math.sin(skill.phase*Math.PI):0
      const fight=skill.stance
@@ -1649,9 +2427,13 @@ async function launch(){
    setText(by('alt'),Math.round(Math.max(0,dispPos.y+(suitSM.state===SUIT_STATES.GROUNDED||suitSM.state===SUIT_STATES.UNSUITED||suitSM.state===SUIT_STATES.DRIVING?0:5))))
    by('charge').style.transform='scaleX('+power+')'
    by('charge').style.background=lockedOut?'#ff7626':''
-   const onFootLabel=charPhys.state===CHAR_STATES.RAGDOLL||charPhys.state===CHAR_STATES.IMPACT?'Ragdoll':charPhys.state===CHAR_STATES.RECOVERY?'Recovering':charPhys.state===CHAR_STATES.STUMBLE?'Stumble':charPhys.state===CHAR_STATES.AIRBORNE||charPhys.state===CHAR_STATES.LOSS_OF_SUPPORT?'Airborne':'On foot'
+   const stageMap={balance:'Balancing',falling:'Falling',impact:'Impact',settled:'Down',recovery:'Recovering'}
+   const footMove=pilotMotionState==='LANDING'?'Landing':pilotMotionState==='JUMPING'?'Jumping':pilotMotionState==='FALLING'?'Falling':dispSpd>5.2?'Running':dispSpd>0.25?'Walking':'Standing'
+   const onFootLabel=stageMap[charPhys.fallStage]||(charPhys.state===CHAR_STATES.RAGDOLL||charPhys.state===CHAR_STATES.IMPACT?'Ragdoll':charPhys.state===CHAR_STATES.RECOVERY?'Recovering':charPhys.state===CHAR_STATES.STUMBLE?'Stumble':footMove)
    const surfLabel=lastPilotSurfaceId==='shallowWater'?'Water':lastPilotSurfaceId.charAt(0).toUpperCase()+lastPilotSurfaceId.slice(1)
-   setText(by('stance'),(suitSM.state===SUIT_STATES.UNSUITED?`${onFootLabel} · ${surfLabel}`:suitSM.state===SUIT_STATES.DRIVING?'Vehicle':suitSM.state===SUIT_STATES.EXITING?'Exiting':suitSM.state===SUIT_STATES.ENTERING?'Suiting up':(acro.name||aero.label||actions.label||(gear.latched?'Tether':null)||(glidePose>.45?'Skid':null)||(diving?'Diving':flying?(wingCarry?'Glide':boost>.36?'Boost':vel.length()>3?'Flight':'Hover'):(landed?'Ground':'Free fall')))).toUpperCase())
+   const deployStageLabel=suitSM.deployStage==='none'?'Deploying':`Deploy · ${suitSM.deployStage}`
+   setText(by('stance'),(suitSM.state===SUIT_STATES.UNSUITED?(vehicleClimbPlan?(vehicleClimbPlan.kind==='climbUp'?'Climbing':'Climbing down'):vehicleOnTop?'On vehicle':`${onFootLabel} · ${surfLabel}`):suitSM.state===SUIT_STATES.DRIVING?'Vehicle':suitSM.state===SUIT_STATES.EXITING?'Exiting':suitSM.state===SUIT_STATES.ENTERING?'Suiting up':suitSM.state===SUIT_STATES.AIRBORNE_DEPLOYMENT?deployStageLabel:(acro.name||aero.label||actions.label||(gear.latched?'Tether':null)||(glidePose>.45?'Skid':null)||(diving?'Diving':flying?(wingCarry?'Glide':boost>.36?'Boost':vel.length()>3?'Flight':'Hover'):(landed?'Ground':'Free fall')))).toUpperCase())
+   if(suitSM.state!==SUIT_STATES.UNSUITED)impactVignette.style.opacity='0'
    by('pulse').classList.toggle('hot',lmb&&!rmb);by('laser').classList.toggle('hot',rmb)
    by('burst').classList.toggle('hot',shockCD>3.12)
    setText(by('burst').lastElementChild,shockCD>0?shockCD.toFixed(1):'Q')
@@ -1661,21 +2443,103 @@ async function launch(){
    by('reticle').style.opacity=String(suitSM.inSuit?(1-plantView)*(1-orbit)*(1-tracking*(1-Math.max(aim,fire))):0)
    by('reticle').style.transform='translate(-50%,-50%) scale('+(1-.34*aim)+')'
    let promptLabel=''
-   if(suitSM.state===SUIT_STATES.DRIVING&&activeVehicle)promptLabel='EXIT '+activeVehicle.label.toUpperCase()
-   else if(suitSM.state===SUIT_STATES.UNSUITED){
-     if(suitSM.canEnter(pilotPos))promptLabel='ENTER SUIT'
-     else{
-       const nearCar=novaVehicles.nearest(pilotPos)
-       if(nearCar)promptLabel='DRIVE '+nearCar.label.toUpperCase()
+   currentInteract=null
+   if(suitSM.state===SUIT_STATES.DRIVING&&activeVehicle){
+     promptLabel='EXIT '+activeVehicle.label.toUpperCase()+'  [F / E]'
+   }else if(suitSM.state===SUIT_STATES.UNSUITED&&!vehicleClimbPlan&&!vehicleDoorAnim&&!activeNpc){
+     if(vehicleOnTop){
+       promptLabel=''
+     }else{
+       const candidates=gatherUnsuitedInteractions({
+         pilotPos,
+         suitAnchor:suitSM.anchor,
+         suitCanEnter:suitSM.canEnter(pilotPos),
+         enterableBuildings:aegisPortals.isInside?aegisPortals.buildings:novaInteriors.buildings,
+         vehicles:aegisPortals.isInside?[]:novaVehicles.vehicles,
+         npcs:aegisPortals.isInside?[]:novaNpcs.npcs,
+         activeSeat,
+       })
+       const lookDir=direction(yaw,0)
+       currentInteract=pickBestInteraction(candidates,pilotPos,lookDir)
+       if(currentInteract){
+         if(currentInteract.kind==='vehicle'){
+           promptLabel=currentInteract.label+'  [F / E]'
+         }else{
+           promptLabel=currentInteract.label
+         }
+       }else if(!aegisPortals.isInside){
+         const pEnt=aegisPortals.nearest(pilotPos,4.2)
+         const cc=city.nearestCar(pilotPos,5.8)
+         if(pEnt)promptLabel='ENTER '+pEnt.name.toUpperCase()+'  [E]'
+         else if(cc)promptLabel='DRIVE '+(cc.model==='atlas'?'CITY SUV':cc.model==='sable'?'SPORTS COUPE':cc.taxi?'YELLOW TAXI':'CITY SEDAN')+'  [F / E]'
+       }
      }
    }else if(suitSM.state===SUIT_STATES.GROUNDED&&!flying&&landed&&vel.length()<=4.5&&!actions.busy&&!pier.riding){
-     promptLabel='EXIT SUIT'
+     let nearCar=null,bestD=5.5
+     for(const cv of novaVehicles.vehicles){
+       if(cv.occupied)continue
+       const d=Math.hypot(cv.x-pos.x,cv.z-pos.z)
+       if(d<=bestD){bestD=d;nearCar=cv}
+     }
+     const cc=nearCar?null:city.nearestCar(pos,5.8)
+     const nearDoor=findNearestExtDoor(pos,3.6)
+     const pEnt=nearDoor?null:aegisPortals.nearest(pos,4.2)
+     if(nearDoor&&!nearDoor.open)promptLabel='OPEN DOOR · '+nearDoor.label+'  [E]'
+     else if(pEnt)promptLabel='ENTER '+pEnt.name.toUpperCase()+'  [E]'
+     else if(nearCar)promptLabel='ENTER '+nearCar.label.toUpperCase()+'  [F]'
+     else if(cc)promptLabel='DRIVE '+(cc.model==='atlas'?'CITY SUV':cc.model==='sable'?'SPORTS COUPE':cc.taxi?'YELLOW TAXI':'CITY SEDAN')+'  [F]'
+     else if(nearDoor&&nearDoor.open)promptLabel='WALK IN OR EXIT SUIT  [E]'
+     else promptLabel='EXIT SUIT'
+   }
+   const inHelmet=suitSM.helmetView&&suitSM.inSuit&&mode==='play'
+   if(inHelmet){
+     hlmScanTimer-=dt
+     if(hlmScanTimer<=0){
+       hlmScanTimer=0.08
+       camera.getWorldDirection(_hlmDir)
+       const rayHit=trace(camera.position,_hlmDir,280,0,true,false)
+       let vehicleHit=null
+       const vehList=novaVehicles.vehicles
+       if(Array.isArray(vehList)){
+         for(let i=0;i<vehList.length;i++){
+           const v=vehList[i]
+           if(!v||typeof v.x!=='number')continue
+           const d=raySphereDistance(camera.position,_hlmDir,{x:v.x,y:(v.y??0)+0.9,z:v.z},2.2)
+           if(d>0&&(!vehicleHit||d<vehicleHit.distance))vehicleHit={distance:d,vehicle:v}
+         }
+       }
+       let suitHit=null
+       if(suitSM.anchor.exists&&!suitSM.anchor.occupied){
+         const sd=raySphereDistance(camera.position,_hlmDir,{x:suitSM.anchor.x,y:(suitSM.anchor.y??0)+1.0,z:suitSM.anchor.z},1.15)
+         if(sd>0)suitHit={distance:sd,anchor:suitSM.anchor}
+       }
+       hlmTarget=classifyHelmetTarget({hit:rayHit,vehicleHit,suitHit,maxRange:280})
+       if(flying){
+         _hlmEye.set(pos.x,pos.y+1.4,pos.z)
+         const clr=trace(_hlmEye,_hlmDir,45,0.25,false,false)
+         hlmFwdClear=clr?clr.distance:Infinity
+       }else{
+         hlmFwdClear=Infinity
+       }
+     }
    }
    helmetHud.update({
+     dt,time,
      active:mode==='play'&&!pier.riding&&!actions.dead,
      suitState:suitSM.state,helmetView:suitSM.helmetView,suitName:kit.title.toUpperCase(),
-     pos:dispPos,speedMs:dispSpd,altM:Math.max(0,dispPos.y),yaw,
-     power,hp:actions.stats().hp??100,boost,promptLabel,
+     pos:dispPos,speedMs:dispSpd,
+     verticalSpeed:suitSM.inSuit?vel.y:pilotVel.y,
+     altM:Math.max(0,dispPos.y),
+     groundDistM:Math.max(0,dispPos.y-groundAt(dispPos.x,dispPos.z)),
+     yaw,pitch,bank,
+     power,powerLockedOut:lockedOut,
+     hp:actions.stats().hp??100,boost,
+     assemblyState:suitSM.isTransitioning?'TRANSITION':suitSM.inSuit?'SEALED':'OPEN',
+     terrainName:(lastPilotSurfaceId||'concrete').toUpperCase(),
+     forwardClearance:hlmFwdClear,
+     landingDetected:landingAlertTimer>0,
+     detectedTarget:hlmTarget,
+     promptLabel,
      suitAnchor:suitSM.anchor,novaSpawn:NOVA_SPAWN
    })
  }
@@ -1803,6 +2667,9 @@ async function launch(){
      }
      fx.update(dt,camera,suitSM.inSuit?boost:0)
      novaCoast.update(dt,time,view.dusk)
+     novaInteriors.update(dt,suitSM.inSuit?pos:pilotPos)
+     aegisPortals.update(dt,suitSM.inSuit?pos:pilotPos)
+     novaVehicles.updateDoors(dt)
      novaVehicles.updateLights(view.dusk)
      if(suitSM.inSuit&&flying&&pos.y<10&&vel.lengthSq()>34*34&&time-lastGust>.18){
        crowd.alarm(pos,14);pier.alarm(pos,14);lastGust=time

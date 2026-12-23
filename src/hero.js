@@ -1743,6 +1743,7 @@ export function createHero(scene) {
     if(suit===20)for(const fire of auxiliary)fire(state);
     if(state.assemblyOpen>=0)assembly.updateOpen(state.assemblyOpen);
     else if(state.assemblyClose>=0)assembly.updateClose(state.assemblyClose);
+    else if(state.assemblyDeploy>=0)assembly.updateDeploy(state.assemblyDeploy);
     else assembly.update(state.assembly);
     root.updateMatrixWorld(true);
   }

@@ -145,7 +145,7 @@ function bindShell(rig,shutters,sections,armor,parts) {
   return {
     select,
     lod(state){
-      select(state.statue?0:state.showcase||state.assembly>=0||state.assemblyOpen>=0||state.assemblyClose>=0?2:1)
+      select(state.statue?0:state.showcase||state.assembly>=0||state.assemblyOpen>=0||state.assemblyClose>=0||state.assemblyDeploy>=0?2:1)
     },
     assembly:{
       update(t){
@@ -167,6 +167,13 @@ function bindShell(rig,shutters,sections,armor,parts) {
       updateClose(t){
         const built=active.count
         active.updateClose(t)
+        if(!built&&active.count)for(const m of rig.spine.children){
+          if(m.isMesh&&m.material===rig.plateMaterial&&m.name.startsWith('Dock '))m.scale.copy(shell.scale)
+        }
+      },
+      updateDeploy(t){
+        const built=active.count
+        active.updateDeploy(t)
         if(!built&&active.count)for(const m of rig.spine.children){
           if(m.isMesh&&m.material===rig.plateMaterial&&m.name.startsWith('Dock '))m.scale.copy(shell.scale)
         }

@@ -219,6 +219,21 @@ export function effects(scene,hero){
      s.mesh.material.color.set(smoke?0x998e85:landing?0xffbe71:i%2?color:0xffffff)
    }
  }
+ // Soft, spark-free ground dust ring for suit touchdowns.
+ function dustPuff(p,strength=1){
+   const k=Math.max(.35,Math.min(1.6,strength))
+   const count=Math.max(10,Math.min(20,Math.round(12*k)))
+   for(let i=0;i<count;i++){
+     const a=2.39996*i+.18*rand(),x=Math.cos(a),z=Math.sin(a)
+     const s=particles[dust++%32]
+     s.mesh.position.set(p.x+x*(.28+.22*rand()),p.y+.12+.06*rand(),p.z+z*(.28+.22*rand()))
+     const v=(2.1+rand()*2.4)*k
+     s.vel.set(x*v,.32+rand()*.58,z*v)
+     s.max=s.life=.58+rand()*.48
+     s.size=(1.15+rand()*1.35)*k
+     s.mesh.material.color.set(i%2?0xafa397:0x8f8378)
+   }
+ }
  function hit(p,n,scale=1,continuous=false) {
    impactLight.color.set(0xff9a42)
   const flare=p.clone().addScaledVector(n,1.3)
@@ -348,5 +363,5 @@ export function effects(scene,hero){
  function quality(level){
    detail=level==='low'?0:level==='medium'?.49:level==='high'?.77:1
  }
- return {pressure:pressure.strip,wash,shot,laserTo,hit,scuff,shatter,wave,update,clear,flash,tint,quality,get detail(){return detail}}
+ return {pressure:pressure.strip,wash,dust:dustPuff,shot,laserTo,hit,scuff,shatter,wave,update,clear,flash,tint,quality,get detail(){return detail}}
 }

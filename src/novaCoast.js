@@ -13,7 +13,7 @@ import {
 
 export { NOVA_BOUNDS, NOVA_BRIDGES, NOVA_SPAWN, NOVA_VEHICLE_SPOTS, buildNovaLayout, isNovaLand, novaGroundHeight }
 
-export function createNovaCoast(scene) {
+export function createNovaCoast(scene, { skipBuildingIndices = null } = {}) {
   const layout = buildNovaLayout()
   const root = new T.Group()
   root.name = 'Nova Coast'
@@ -183,7 +183,10 @@ export function createNovaCoast(scene) {
 
   // Instanced buildings grouped by district for high frame rates.
   const groups = { highrise: [], midrise: [], residential: [] }
-  for (const b of layout.buildings) groups[b.district].push(b)
+  layout.buildings.forEach((b, i) => {
+    if (skipBuildingIndices && skipBuildingIndices.has(i)) return
+    groups[b.district].push(b)
+  })
 
   const unitBox = new T.BoxGeometry(1, 1, 1)
   const makeDistrict = (list, mat, cast) => {
@@ -269,15 +272,44 @@ export function createNovaCoast(scene) {
   bulbs.instanceMatrix.needsUpdate = true
   root.add(poles, bulbs)
 
-  // Solid collision boxes for fast ray/push-out checks (bridges + buildings).
-  const colliders = layout.buildings.map(b => ({
-    minX: b.x - b.w * 0.5,
-    maxX: b.x + b.w * 0.5,
-    minY: 0,
-    maxY: b.h,
-    minZ: b.z - b.d * 0.5,
-    maxZ: b.z + b.d * 0.5,
-  }))
+  // Solid collision boxes for fast ray/push-out checks (bridges + buildings), carrying real metadata for helmet targeting.
+  // Upgraded enterable buildings manage their own carved-doorway wall & door colliders.
+  const colliders = []
+  layout.buildings.forEach((b, i) => {
+    if (skipBuildingIndices && skipBuildingIndices.has(i)) return
+    colliders.push({
+      id: `nc_bldg_${i}`,
+      name: `${b.district === 'highrise' ? 'NOVA TOWER' : b.district === 'residential' ? 'COAST RESIDENCE' : 'NOVA BLOCK'} ${String(i + 1).padStart(2, '0')}`,
+      classification: b.district === 'highrise' ? 'BUILDING · HIGHRISE' : b.district === 'residential' ? 'BUILDING · RESIDENTIAL' : 'BUILDING · MIDRISE',
+      district: b.district,
+      w: Math.round(b.w),
+      d: Math.round(b.d),
+      h: Math.round(b.h),
+      minX: b.x - b.w * 0.5,
+      maxX: b.x + b.w * 0.5,
+      minY: 0,
+      maxY: b.h,
+      minZ: b.z - b.d * 0.5,
+      maxZ: b.z + b.d * 0.5,
+    })
+  })
+  // Include the 12 harbor shipping containers so walking, flying, and driving stop solidly at them.
+  for (let i = 0; i < 12; i++) {
+    const cx = 960 + (i % 6) * 14
+    const cy = 1.4 + Math.floor(i / 6) * 2.7
+    const cz = 456
+    colliders.push({
+      id: `nc_container_${i}`,
+      name: `CARGO CONTAINER ${String(i + 1).padStart(2, '0')}`,
+      classification: 'PROP · CONTAINER',
+      minX: cx - 3.1,
+      maxX: cx + 3.1,
+      minY: cy - 1.35,
+      maxY: cy + 1.35,
+      minZ: cz - 1.3,
+      maxZ: cz + 1.3,
+    })
+  }
 
   const tmpVec = new T.Vector3()
   function ray(origin, dir, maxDist = 200, radius = 0) {
@@ -308,6 +340,16 @@ export function createNovaCoast(scene) {
           point: tmpVec.clone(),
           normal: new T.Vector3(nx, ny, nz),
           object: root,
+          building: true,
+          meta: {
+            id: c.id,
+            name: c.name,
+            classification: c.classification,
+            w: c.w,
+            d: c.d,
+            h: c.h,
+            district: c.district,
+          },
         }
       }
     }
@@ -363,6 +405,7 @@ export function createNovaCoast(scene) {
   return {
     root,
     layout,
+    colliders,
     bridgeMeshes,
     ray,
     separate,

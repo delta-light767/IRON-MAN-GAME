@@ -1557,8 +1557,39 @@ export function createCity(scene) {
     }
     return result
   }
+  function nearestCar(pos,maxDist=5.5){
+    let best=null,bestD=maxDist
+    for(let i=0;i<cars.length;i++){
+      const c=cars[i]
+      if(c.dead||c.wreck||c.wet||c===cargo||tossed.has(c))continue
+      const d=Math.hypot(c.x-pos.x,c.z-pos.z)
+      if(d<=bestD&&Math.abs((c.y-c.h*.5)-(pos.y??0))<=2.4){bestD=d;best=c}
+    }
+    return best
+  }
+  function claimCar(id){
+    const c=cars.find(v=>v.id===id)
+    if(!c||c.dead||c.wreck||c.wet||c===cargo||tossed.has(c))return null
+    const info={
+      cityCarId:c.id,
+      x:c.x,
+      y:c.y-c.h*.5,
+      z:c.z,
+      heading:c.heading??(c.w>c.d?Math.sign(c.speed||1)*Math.PI*.5:((c.speed||1)>0?0:Math.PI)),
+      model:c.model,
+      taxi:!!c.taxi,
+      color:c.paint??(c.taxi?0xffb519:0x4b5c72),
+    }
+    c.dead=true
+    for(const {type,i} of c.parts){
+      type.mesh.instanceMatrix.array.fill(0,16*i,16*i+15)
+      type.mesh.instanceMatrix.needsUpdate=true
+    }
+    trafficGrid.invalidate()
+    return info
+  }
   function ground(x,z) {return offshore(x,z)?-5:0}
-  return {streets29,lots,bridges,pavement,parks,ground,walks,roadCut,clearRoadCuts,update,ray,damage,reset,gust,
+  return {streets29,lots,bridges,pavement,parks,ground,walks,roadCut,clearRoadCuts,update,ray,damage,reset,gust,nearestCar,claimCar,
     get bridgeStats(){return crossing.stats()},
     get fleetStats(){return fleet.stats()},
     get trafficStats(){return cars.map(c=>({id:c.id,x:c.x,y:c.y,z:c.z,width:c.w,length:c.d,height:c.h,

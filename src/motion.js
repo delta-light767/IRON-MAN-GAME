@@ -500,7 +500,7 @@ export function makeMotion(rig){
     const {melee,kick,strike,coil,uppercut,strikingSide,chest,load,salvo,shock,
       fracture,dodge,block,parry,hurt,ko,slam,grab,carry,toss,loadBack,driveDown,fan}=act
     const airWind=state.airWind||0,airDrive=state.airDrive||0,airReturn=state.airReturn||0
-    const fit=state.assemblyOpen>=0?1:state.assemblyClose>=0?(1-fade(state.assemblyClose,1.05,1.62)):state.assembly>=0?bell(state.assembly,0,.37,1.51,2.1):0
+    const fit=state.assemblyOpen>=0?1:state.assemblyClose>=0?(1-fade(state.assemblyClose,1.05,1.62)):state.assemblyDeploy>=0?(1-fade(state.deployTakeoff||0,0.05,0.6)):state.assembly>=0?bell(state.assembly,0,.37,1.51,2.1):0
     const dodgeSide=state.dodgeSide||1
     const cork=state.cork||0,circuit=state.loop||0,kickOut=state.wallKick||0
     const rollAngle=cork+(state.roll||0),flipAngle=state.flip||0
@@ -912,6 +912,32 @@ export function makeMotion(rig){
         l.wrist.rotation.x=blend(l.wrist.rotation.x,-.46-.49*extend)
       }
     }
+    // Synchronized Airborne Suit Deployment pose:
+    //   1. While assembling (deployStand=0): locked identically to pilotRig.deployFly.
+    //   2. As helmet & legs seal (deployStand->1): smoothly rights itself upright into a solid suit-ready stance.
+    //   3. Stays cleanly upright at completion — never tips back into a horizontal sleeping pose.
+    if(state.assemblyDeploy>=0){
+      const fire=clamp(state.deployFire??0,0,1)
+      const stand=clamp(state.deployStand||0,0,1)
+      pivot.position.set(0,lerp(1.06,0.96,stand),0)
+      pivot.rotation.set(lerp(-1.18,0.0,stand),0,0,'ZXY')
+      spine.rotation.set(lerp(-0.14,0.0,stand),0,0)
+      head.rotation.set(lerp(1.18,0.02,stand),0,0)
+      for(const l of limbs){
+        const s=l.s
+        l.arm.rotation.set(lerp(-0.32,0.04,stand),s*lerp(-0.20,0,stand),s*lerp(0.56,0.22,stand))
+        l.elbow.rotation.set(lerp(0.20,0.18,stand),0,0)
+        l.wrist.rotation.set(lerp(-0.42,0.12,stand),0,0,'XYZ')
+        l.thigh.rotation.set(lerp(-0.08+s*0.03,0.0,stand),0,s*lerp(0.09,0.06,stand),'YZX')
+        l.knee.rotation.set(lerp(-0.18,-0.04,stand),0,0)
+        l.boot.rotation.set(lerp(-0.48,0.02,stand),0,0,'XZY')
+      }
+      thrust=fire*0.92
+      jetGain=fire*0.78
+      jetPitch=lerp(-0.08,0.04,stand)
+      handPitch=lerp(-0.12,0.34,stand)
+      return
+    }
     pivot.position.y+=.018*bell(q,.697,.793,.822,.894)
     thrust=(1-.81*fit)*flying*(.83+.17*prone+.32*launch+.114*vertical+.25*stop+.63*airDrive+.17*airReturn)*(1-ko)
     jetGain=clamp(boost+prone*.68+airDrive*.95-.79*launch,0,1)*(1-.82*catchAir)
@@ -953,7 +979,7 @@ export function makeMotion(rig){
       }
       // The individual kit pose is now applied. Keep the distinctive
       // asymmetry but carry drag in the elbow rather than a bent wrist.
-      if(follow>.001){
+      if(follow>.001&&!(state.assemblyDeploy>=0)){
         const {arm,elbow,knee,thigh}=l
         const manta=suit===18,heavy=suit===19,comet=suit===20
         const inside=s*leanInto
@@ -990,16 +1016,21 @@ export function makeMotion(rig){
       const wave=1+.044*cos(t*2.9+s*1.1)
       const flare=fade(launch,.169,.381)
       const u=state.action==='backroll'?state.phase:0
-      const lift=.75*bell(u,.03,.109,.14,.196)+.54*bell(u,.747,.802,.842,.933)+.35*(state.skate||0)
-      const springLight=.035*(state.runwayBound||0)*(1-flying)
-      l.footJet(t+s,springLight+lift+.81*(state.chargeLift||0)+thrust*(1-.59*dive)*wave*(1-.37*(state.launchChase||0)),jetGain,suit,axis,jetPitch,footRoll,flare,state.chargeLift ? .81+.19*state.chargeLift:state.ignition||0)
+      const groundedOff=state.grounded&&!state.fly&&!(state.assemblyDeploy>=0)
+      const skateJet=groundedOff?0:(state.skate||0)
+      const lift=.75*bell(u,.03,.109,.14,.196)+.54*bell(u,.747,.802,.842,.933)+.35*skateJet
+      const springLight=groundedOff?0:.035*(state.runwayBound||0)*(1-flying)
+      const footThrust=groundedOff?(.81*(state.chargeLift||0)+lift):(springLight+lift+.81*(state.chargeLift||0)+thrust*(1-.59*dive)*wave*(1-.37*(state.launchChase||0)))
+      const footGain=groundedOff?0:jetGain
+      const footIgn=groundedOff?0:(state.chargeLift ? .81+.19*state.chargeLift:state.ignition||0)
+      l.footJet(t+s,footThrust,footGain,suit,axis,jetPitch,footRoll,groundedOff?0:flare,footIgn)
       const holding=(state.breach||0)>.28||['sweep','carry','lift','throw','kick','uppercut','cross','punch','block'].includes(state.action)
       const closing=bell(state.brakeAge??3,.226,.399,.81,1.231)*(state.arrest||0)
       const palmsFree=holding?0:state.action==='airdrop'?fade(state.phase,.58,.75):l===limbs[0]?1-pull:1
       const gate=clamp((state.ignition||0)+.88*(state.launchChase||0),0,1)
       const freeHand=clips.name==='launch'||clips.name==='tether'&&s===1?1:1-clips.weight
-      const palmPower=.068*(state.chargeLift||0)+.54*lift+.034*(state.windup||0)*(1-flying)+thrust*(1-l.shot)*(1-show)*wave*palmsFree*freeHand*(1-closing)*(1-.68*gate)
-      l.handJet(t+s*.23,palmPower,jetGain,suit,axis,handPitch,handRoll,0,0)
+      const palmPower=groundedOff?(.068*(state.chargeLift||0)+.54*lift):(.068*(state.chargeLift||0)+.54*lift+.034*(state.windup||0)*(1-flying)+thrust*(1-l.shot)*(1-show)*wave*palmsFree*freeHand*(1-closing)*(1-.68*gate))
+      l.handJet(t+s*.23,palmPower,footGain,suit,axis,handPitch,handRoll,0,0)
     }
   }
   return {pose,exhaust,feedback:clips,get phase(){return phase}}

@@ -1572,7 +1572,7 @@ function splitPlant(roof){
   return groups.concat(auxiliary);
 }
 
-export function createBuildings(scene,lots) {
+export function createBuildings(scene,lots,skipIds=null) {
   const traces=impactTraces(scene),stats={area:0,collapses:0};
   const hardware=salvage29(scene,(x,z)=>scene.userData.ground?.(x,z)??0)
   function detach(t,p){
@@ -1599,7 +1599,7 @@ export function createBuildings(scene,lots) {
     },7,false)
     mesh.geometry.dispose()
   }
-  const towers=lots.map(design), field=skylineMap(towers), mat=architectureMaterial(scene,field), dust=rubble(scene,traces);
+  const towers=(skipIds&&skipIds.size?lots.filter(l=>!skipIds.has(l.id)):lots).map(design), field=skylineMap(towers), mat=architectureMaterial(scene,field), dust=rubble(scene,traces);
   const salvage=createSalvage(scene,Batch,mat,rnd);
   const borough=neighborhood(scene,towers);
   const buckets=new Map(), chunks=[], changed=new Set(), falling=[],detailing=new Map();

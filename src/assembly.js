@@ -1,5 +1,5 @@
 import {BufferGeometry,Mesh,MathUtils} from 'three'
-import {suitOutTrackK,suitCloseTrackK,SUIT_OUT_DURATION,SUIT_OUT_LATCHES,SUIT_CLOSE_DURATION,SUIT_CLOSE_LATCHES} from './suitState.js'
+import {suitOutTrackK,suitCloseTrackK,suitDeployTrack,SUIT_OUT_DURATION,SUIT_OUT_LATCHES,SUIT_CLOSE_DURATION,SUIT_CLOSE_LATCHES,DEPLOY_ASSEMBLE_DURATION} from './suitState.js'
 
 // start, latch, then displacement and rotation of the open panel, expressed
 // in the corresponding joint's local frame. Panels keep their dimensions.
@@ -54,8 +54,9 @@ export function makeAssembly(sections,armor){
         panel.name='Dock '+id
         panel.visible=false
         panel.userData.innerBody=id==='fixed'&&!!mesh.parent.userData.innerBody
+        const zone=mesh.parent.finishZone??0
         mesh.parent.add(panel)
-        parts.push({id,side,panel})
+        parts.push({id,side,panel,zone})
       }
     }
   }
@@ -63,7 +64,11 @@ export function makeAssembly(sections,armor){
     if(!active)return
     active=false
     for(const {mesh} of sections)mesh.visible=true
-    for(const {panel} of parts)panel.visible=false
+    for(const {panel} of parts){
+      panel.visible=false
+      panel.position.set(0,0,0)
+      panel.rotation.set(0,0,0)
+    }
     armor.energy(1)
   }
   function applyPanel(id,s,p,k){
@@ -146,5 +151,46 @@ export function makeAssembly(sections,armor){
       applyPanel(id,s,p,suitCloseTrackK(id,t))
     }
   }
-  return {update,updateOpen,updateClose,close,get active(){return active},get count(){return parts.length}}
+  // Dedicated Airborne Suit Deployment (`*` key): real armour panels fly in
+  // along curved radial body-clearance arcs and lock onto the moving hero rig
+  // bones using the exact original hinge transforms. Never modifies hangar SuitUp!
+  function zoneRevealTime(zone){
+    if(zone===5)return 2.72       // head/helmet inner shell waits for faceplate close
+    if(zone===2)return 1.06       // shoulder inner joint after pauldrons arrive
+    if(zone===4||zone===8)return 1.66 // forearms & hands after gauntlets wrap
+    if(zone===3||zone===7||zone===9)return 2.24 // pelvis/legs/boots after leg plates arrive
+    return 1.42                   // spine/torso after rear + chest + core seal
+  }
+  function updateDeploy(t){
+    if(!(t>=0&&t<DEPLOY_ASSEMBLE_DURATION))return close()
+    if(!parts.length)build()
+    if(!active){
+      for(const {mesh} of sections)mesh.visible=false
+      active=true
+    }
+    const power=MathUtils.smoothstep(t,2.10,2.88)
+    armor.energy(Math.max(.14,.14+.86*power+2.6*Math.exp(-(((t-2.94)/.072)**2))))
+    for(const {id,side:s,panel:p,zone} of parts){
+      if(id==='fixed'){
+        p.visible=t>=zoneRevealTime(zone)
+        continue
+      }
+      const tr=suitDeployTrack(id,t)
+      p.visible=id==='eyes'?(tr.visible&&t>=2.62):tr.visible
+      if(!p.visible)continue
+      applyPanel(id,s,p,tr.k)
+      if(tr.dx||tr.dy||tr.dz||tr.rx||tr.ry||tr.rz){
+        // Preserve true symmetry: center pieces (s === 0: core, mask, eyes, center rear)
+        // never shift asymmetrically off x = 0; paired pieces mirror cleanly with s = -1/+1.
+        const sx=s
+        p.position.x+=sx*tr.dx
+        p.position.y+=tr.dy
+        p.position.z+=tr.dz
+        p.rotation.x+=tr.rx
+        p.rotation.y+=tr.ry*sx
+        p.rotation.z+=tr.rz*sx
+      }
+    }
+  }
+  return {update,updateOpen,updateClose,updateDeploy,close,get active(){return active},get count(){return parts.length}}
 }
